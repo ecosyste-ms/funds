@@ -29,14 +29,17 @@ class ProjectAllocation < ApplicationRecord
 
   def refresh_funded!
     with_lock do
-      expense = Invitation.joins(:project_allocation)
-        .where(project_allocations: { allocation_id: allocation_id })
-        .where("invitations.project_allocation_id = :id OR (invitations.data->'aggregated_allocation_ids')::jsonb @> jsonb_build_array(CAST(:id AS bigint))", id: id)
-        .order(Arel.sql("NULLIF(invitations.member_invitation_id, '') IS NULL"), id: :desc)
-        .first
-
+      expense = allocation_invitation
       update_column(:funded, expense ? %w[APPROVED PAID].include?(expense.status) : paid?)
     end
+  end
+
+  def allocation_invitation
+    Invitation.joins(:project_allocation)
+      .where(project_allocations: { allocation_id: allocation_id })
+      .where("invitations.project_allocation_id = :id OR (invitations.data->'aggregated_allocation_ids')::jsonb @> jsonb_build_array(CAST(:id AS bigint))", id: id)
+      .order(Arel.sql("NULLIF(invitations.member_invitation_id, '') IS NULL"), id: :desc)
+      .first
   end
 
   def self.update_funding_sources
@@ -799,24 +802,18 @@ class ProjectAllocation < ApplicationRecord
     invitation.present? && invitation.accepted_at.present?
   end
 
-  def potential_transactions
-    Transaction.where(amount: -(amount_cents)/100.0)
-  end
-
   def find_transaction
-    # if invitation use its data['legacyId']
-    if potential_transactions.length == 1
-      return potential_transactions.first
-    else
-      return unless funding_source.present?
-
-      potential_transactions.select{|t| t.account == funding_source.name }.first
-    end
+    order_ids = events.successes.for_type('payout_osc_collective')
+      .select(Arel.sql("metadata #>> '{response,createOrder,order,id}'"))
+    fund.transactions.expenses.where(transaction_kind: 'BALANCE_TRANSFER', currency: 'USD', amount: -amount_cents / 100.0)
+      .where("transactions.order->>'id' IN (?)", order_ids).first
   end
 
   def status
     return 'REJECTED' if funding_rejected?
-    return invitation.status if invitation.present?
+    expense = invitation
+    expense = allocation_invitation unless expense&.member_invitation_id.present?
+    return expense.status if expense&.status.present?
     return 'PAID' if find_transaction.present?
   end
 
