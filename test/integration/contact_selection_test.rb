@@ -46,7 +46,7 @@ class ContactSelectionTest < ActionDispatch::IntegrationTest
     })
     request = stub_request(:post, /graphql\/v2/).with { |req|
       JSON.parse(req.body).dig('variables', 'expense', 'payee', 'email') == 'luigi@example.com'
-    }.to_return(body: { data: { draftExpenseAndInviteUser: { id: 'expense', legacyId: 123, status: 'DRAFT' } } }.to_json)
+    }.to_return(body: { data: { draftExpenseAndInviteUser: { id: 'expense', legacyId: 123, status: 'DRAFT', draftKey: 'key' } } }.to_json)
 
     @allocation.payout
 
@@ -111,7 +111,7 @@ class ContactSelectionTest < ActionDispatch::IntegrationTest
     })
     request = stub_request(:post, /graphql\/v2/).with { |req|
       JSON.parse(req.body).dig('variables', 'expense', 'payee', 'email') == 'original@example.com'
-    }.to_return(body: { data: { draftExpenseAndInviteUser: { id: 'expense', legacyId: 126, status: 'DRAFT' } } }.to_json)
+    }.to_return(body: { data: { draftExpenseAndInviteUser: { id: 'expense', legacyId: 126, status: 'DRAFT', draftKey: 'key' } } }.to_json)
 
     @allocation.payout
 
@@ -124,7 +124,7 @@ class ContactSelectionTest < ActionDispatch::IntegrationTest
     token = original.token
     @project.confirm_contact_email!('confirmed@example.com')
     stub_request(:post, /graphql\/v2/).to_return(body: {
-      data: { draftExpenseAndInviteUser: { id: 'expense', legacyId: 125, status: 'DRAFT' } }
+      data: { draftExpenseAndInviteUser: { id: 'expense', legacyId: 125, status: 'DRAFT', draftKey: 'key' } }
     }.to_json)
 
     assert_difference('Invitation.count', 1) { @allocation.payout }

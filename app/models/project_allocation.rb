@@ -126,7 +126,7 @@ class ProjectAllocation < ApplicationRecord
     return if funding_rejected?
     return if paid?
 
-    return if !is_proxy_collective? && blocked_by_pending_proxy_attempt?
+    return if !is_proxy_collective? && blocked_by_pending_attempt?
 
     log_event('payout_started', metadata: { payout_method: payout_method_name, amount_cents: amount_cents })
 
@@ -134,7 +134,6 @@ class ProjectAllocation < ApplicationRecord
       puts "  Sending to OSC collective: #{funding_source.name}"
       result = send_to_osc_collective(collective_slug, amount_cents)
       if result
-        update!(paid_at: Time.now)
         log_event('payout_completed', message: "Sent to OSC collective: #{funding_source.name}")
       else
         log_event('payout_failed', status: 'error', message: "Failed to send to OSC collective: #{funding_source.name}")
@@ -143,7 +142,6 @@ class ProjectAllocation < ApplicationRecord
       puts "  Sending to non-OSC collective: #{funding_source.name}"
       result = send_draft_expense_invitation_to_collective(collective_slug, amount_cents, non_osc_collective_expense_invite_description)
       if result
-        update!(paid_at: Time.now)
         log_event('payout_completed', message: "Sent to non-OSC collective: #{funding_source.name}")
       else
         log_event('payout_failed', status: 'error', message: "Failed to send to non-OSC collective: #{funding_source.name}")
@@ -172,7 +170,6 @@ class ProjectAllocation < ApplicationRecord
       if result.is_a?(Hash) && result[:skipped]
         log_event('payout_skipped', status: 'success', message: "Skipped expense invite: #{result[:skipped]}", metadata: result)
       elsif result
-        update!(paid_at: Time.now)
         log_event('payout_completed', message: "Sent expense invite to: #{contact_email}")
       else
         log_event('payout_failed', status: 'error', message: "Failed to send expense invite to: #{contact_email}")
@@ -187,7 +184,7 @@ class ProjectAllocation < ApplicationRecord
     return if funding_rejected?
     return if paid?
 
-    return if blocked_by_pending_proxy_attempt?
+    return if blocked_by_pending_attempt?
 
     unless project && contact_email.present?
       puts "  No contact email for #{project.to_s}, cannot fall back to email invite"
@@ -200,7 +197,6 @@ class ProjectAllocation < ApplicationRecord
     if result.is_a?(Hash) && result[:skipped]
       log_event('payout_skipped', status: 'success', message: "Skipped expense invite fallback: #{result[:skipped]}", metadata: result)
     elsif result
-      update!(paid_at: Time.now)
       log_event('payout_completed', message: "Sent expense invite (fallback) to: #{contact_email}")
     else
       log_event('payout_failed', status: 'error', message: "Failed to send expense invite fallback to: #{contact_email}")
@@ -263,15 +259,24 @@ class ProjectAllocation < ApplicationRecord
       }
     }
 
-    response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_expense_invite_fallback')
-    return nil unless response_body
+    with_payout_attempt('invite', contact_email) do |reference|
+      variables[:expense][:reference] = reference
+      response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_expense_invite_fallback')
+      data = response_body&.dig('data', 'draftExpenseAndInviteUser')
+      next unless expense_receipt?(data, draft_key: true)
 
-    data = response_body['data']['draftExpenseAndInviteUser']
-    puts "Expense draft created successfully (fallback):"
-    puts JSON.pretty_generate(data)
-    inv = record_expense_invitation(data)
-    log_event('expense_created', invitation_record: inv, metadata: { legacy_id: data['legacyId'], fallback: true })
-    inv
+      puts "Expense draft created successfully (fallback):"
+      puts JSON.pretty_generate(data)
+      inv = record_expense_invitation(data)
+      log_event('expense_created', invitation_record: inv, metadata: { legacy_id: data['legacyId'], fallback: true, reference: reference })
+      inv
+    end
+  end
+
+  # Email invites skip Open Collective's invite, so the draft key is the only way the maintainer reaches the draft.
+  def expense_receipt?(data, draft_key: false)
+    data.is_a?(Hash) && data['id'].present? && data['legacyId'].present? && data['status'].present? &&
+      (!draft_key || data['draftKey'].present?)
   end
 
   def send_aggregated_proxy_payout(allocations, total_cents, verify_receipt: false)
@@ -292,7 +297,7 @@ class ProjectAllocation < ApplicationRecord
     existing, attempt = reserve_proxy_expense(ids, vendor, total_cents)
     expense = existing
     if attempt
-      reference = "funds-proxy-#{attempt.id}"
+      reference = attempt.payout_reference
       begin
         expense = yield vendor, reference
       rescue ActiveRecord::RecordInvalid => e
@@ -330,31 +335,67 @@ class ProjectAllocation < ApplicationRecord
 
   def reserve_proxy_expense(ids, vendor, total_cents)
     allocation.with_lock do
+      pending = pending_payout_attempt(ids)
+      raise ProxyCollective::PayoutError, "Reconcile expense reference #{pending.payout_reference} before retrying" if pending
+
       receipt = existing_proxy_expense(ids)
       next [receipt, nil] if receipt
 
-      pending = pending_proxy_attempt(ids)
-      raise ProxyCollective::PayoutError, "Reconcile expense reference funds-proxy-#{pending.id} before retrying" if pending
-
       vendor.ensure_payout_method!
       [nil, log_event('proxy_expense_attempt', status: 'pending',
-        metadata: { allocation_ids: ids, vendor_slug: vendor.slug, amount_cents: total_cents })]
+        metadata: { allocation_ids: ids, vendor_slug: vendor.slug, amount_cents: total_cents,
+          reference: ProjectAllocationEvent.new_payout_reference('proxy') })]
     end
   end
 
-  def blocked_by_pending_proxy_attempt?
-    pending = pending_proxy_attempt([id])
+  def blocked_by_pending_attempt?
+    pending = pending_payout_attempt([id])
     return false unless pending
 
-    log_event('payout_failed', status: 'error', message: "Reconcile expense reference funds-proxy-#{pending.id} before retrying")
+    log_event('payout_failed', status: 'error', message: "Reconcile expense reference #{pending.payout_reference} before retrying")
     true
   end
 
-  def pending_proxy_attempt(ids)
-    ProjectAllocationEvent.where(allocation_id: allocation_id, event_type: 'proxy_expense_attempt', status: 'pending')
+  def pending_payout_attempt(ids)
+    ProjectAllocationEvent.where(allocation_id: allocation_id, event_type: ProjectAllocationEvent::ATTEMPT_EVENTS, status: 'pending')
       .where(<<~SQL, ids.map(&:to_s)).first
         EXISTS (SELECT 1 FROM json_array_elements_text(metadata->'allocation_ids') AS member(id) WHERE member.id IN (?))
       SQL
+  end
+
+  # Records intent before a payout mutation; the attempt stays pending, blocking retries,
+  # until a verified receipt comes back or the reference is reconciled against Open Collective.
+  def with_payout_attempt(kind, target)
+    attempt = allocation.with_lock do
+      if (pending = pending_payout_attempt([id]))
+        log_event('payout_failed', status: 'error', message: "Reconcile expense reference #{pending.payout_reference} before retrying")
+        next
+      end
+      next if ProjectAllocation.where(id: id).where.not(paid_at: nil).exists?
+
+      log_event('payout_attempt', status: 'pending',
+        metadata: { kind: kind, allocation_ids: [id], amount_cents: amount_cents, target: target,
+          reference: ProjectAllocationEvent.new_payout_reference(kind) })
+    end
+    return unless attempt
+
+    begin
+      receipt = yield attempt.payout_reference
+      if receipt
+        receipt_id = receipt.is_a?(Invitation) ? receipt.member_invitation_id : receipt.dig('order', 'id')
+        # Closing the attempt and marking the allocation paid commit together, so a crash
+        # between them leaves the attempt pending instead of allowing a second request.
+        ProjectAllocation.transaction do
+          attempt.update!(status: 'success', invitation: (receipt if receipt.is_a?(Invitation)),
+            metadata: attempt.metadata.merge('receipt_id' => receipt_id))
+          update!(paid_at: Time.current)
+        end
+      end
+      receipt
+    rescue ActiveRecord::RecordInvalid => e
+      log_event('payout_failed', status: 'error', message: "Could not save #{e.record.class.name} for expense reference #{attempt.payout_reference}. Reconcile before retrying")
+      nil
+    end
   end
 
   def existing_proxy_expense(ids)
@@ -538,15 +579,18 @@ class ProjectAllocation < ApplicationRecord
       }
     }
 
-    response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_expense_invite')
-    return nil unless response_body
+    with_payout_attempt('invite', contact_email) do |reference|
+      variables[:expense][:reference] = reference
+      response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_expense_invite')
+      data = response_body&.dig('data', 'draftExpenseAndInviteUser')
+      next unless expense_receipt?(data, draft_key: true)
 
-    data = response_body['data']['draftExpenseAndInviteUser']
-    puts "Expense draft created successfully:"
-    puts JSON.pretty_generate(data)
-    inv = record_expense_invitation(data)
-    log_event('expense_created', invitation_record: inv, metadata: { legacy_id: data['legacyId'] })
-    inv
+      puts "Expense draft created successfully:"
+      puts JSON.pretty_generate(data)
+      inv = record_expense_invitation(data)
+      log_event('expense_created', invitation_record: inv, metadata: { legacy_id: data['legacyId'], reference: reference })
+      inv
+    end
   end
 
   def send_to_osc_collective(collective_slug, amount_cents)
@@ -559,7 +603,7 @@ class ProjectAllocation < ApplicationRecord
         $amount: AmountInput!,
         $frequency: ContributionFrequency!,
         $isBalanceTransfer: Boolean!,
-        $paymentMethodId: String!
+        $customData: JSON
       ) {
         createOrder(order: {
           fromAccount: $fromAccount,
@@ -567,7 +611,7 @@ class ProjectAllocation < ApplicationRecord
           amount: $amount,
           frequency: $frequency,
           isBalanceTransfer: $isBalanceTransfer,
-          paymentMethod: { id: $paymentMethodId }
+          customData: $customData
         }) {
           order {
             id
@@ -586,16 +630,21 @@ class ProjectAllocation < ApplicationRecord
       toAccount: { slug: collective_slug },
       amount: { currency: "USD", valueInCents: amount_cents },
       frequency: "ONETIME",
-      isBalanceTransfer: true,
-      paymentMethodId: fund.osc_payment_method['id']
+      isBalanceTransfer: true
     }
 
-    response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_osc_collective')
-    return nil unless response_body
+    with_payout_attempt('osc', collective_slug) do |reference|
+      variables[:customData] = { reference: reference }
+      response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_osc_collective')
+      receipt = response_body&.dig('data', 'createOrder')
+      order = receipt&.dig('order')
+      next unless order.is_a?(Hash) && order['id'].present? && order['status'] == 'PAID' &&
+        order.dig('amount', 'currency') == 'USD' && order.dig('amount', 'value').to_d * 100 == amount_cents
 
-    puts "Order created successfully:"
-    puts JSON.pretty_generate(response_body['data']['createOrder'])
-    response_body['data']['createOrder']
+      puts "Order created successfully:"
+      puts JSON.pretty_generate(receipt)
+      receipt
+    end
   end
 
   def email_invite_expense_title
@@ -660,15 +709,18 @@ class ProjectAllocation < ApplicationRecord
       }
     }
 
-    response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_non_osc_collective')
-    return nil unless response_body
+    with_payout_attempt('collective', collective_slug) do |reference|
+      variables[:expense][:reference] = reference
+      response_body = oc_api_request(query: query, variables: variables, event_type: 'payout_non_osc_collective')
+      data = response_body&.dig('data', 'draftExpenseAndInviteUser')
+      next unless expense_receipt?(data)
 
-    data = response_body['data']['draftExpenseAndInviteUser']
-    puts "Draft expense created successfully and invitation sent:"
-    puts JSON.pretty_generate(data)
-    inv = record_expense_invitation(data)
-    log_event('expense_created', invitation_record: inv, metadata: { legacy_id: data['legacyId'] })
-    data
+      puts "Draft expense created successfully and invitation sent:"
+      puts JSON.pretty_generate(data)
+      inv = record_expense_invitation(data)
+      log_event('expense_created', invitation_record: inv, metadata: { legacy_id: data['legacyId'], reference: reference })
+      inv
+    end
   end
 
   def send_expense_to_vendor(vendor, amount_cents, reference)

@@ -120,7 +120,8 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
     @members.last.payout
 
     attempt = ProjectAllocationEvent.for_type('proxy_expense_attempt').sole
-    assert_equal "funds-proxy-#{attempt.id}", reference
+    assert_equal attempt.payout_reference, reference
+    assert_match(/\Afunds_proxy_\h{16}\z/, reference)
     assert_equal 'pending', attempt.status
     assert_equal @members.map(&:id).sort, attempt.metadata.fetch('allocation_ids')
     assert_requested create_request, times: 1
@@ -168,7 +169,7 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
     assert_requested creates, times: 1
     @members.each do |member|
       assert_nil member.reload.paid_at
-      assert_includes member.events.for_type('payout_failed').first.message, "funds-proxy-#{attempt.id}"
+      assert_includes member.events.for_type('payout_failed').first.message, attempt.payout_reference
     end
   end
 
