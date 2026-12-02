@@ -2,6 +2,14 @@ class Transaction < ApplicationRecord
   belongs_to :fund
   validates :uuid, uniqueness: true
 
+  after_save :refresh_transfer_funding, if: -> { [transaction_kind, transaction_kind_before_last_save].include?('BALANCE_TRANSFER') }
+  after_destroy :refresh_transfer_funding, if: -> { transaction_kind == 'BALANCE_TRANSFER' }
+
+  def refresh_transfer_funding
+    cents = [amount, amount_before_last_save].compact.map { |value| (-value * 100).round }
+    Fund.where(id: [fund_id, fund_id_before_last_save].compact).order(:id).each { |f| f.refresh_transfer_funding!(amounts: cents) }
+  end
+
   counter_culture :fund, execute_after_commit: true
 
   scope :donations, -> { where(transaction_type: 'CREDIT') }

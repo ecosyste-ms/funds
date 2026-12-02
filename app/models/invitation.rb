@@ -1,4 +1,6 @@
 class Invitation < ApplicationRecord
+  APPROVED_EXPENSE_STATUSES = %w[APPROVED PROCESSING SCHEDULED_FOR_PAYMENT PAID].freeze
+
   validates :token, presence: true, uniqueness: true
 
   belongs_to :project_allocation

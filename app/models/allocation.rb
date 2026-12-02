@@ -39,23 +39,23 @@ class Allocation < ApplicationRecord
   end
 
   def complete_payout_total_cents
-    project_allocations.select(&:success?).sum(&:amount_cents)
+    project_allocations.funded.sum(:amount_cents)
   end
 
   def complete_payout_projects_count
-    project_allocations.select(&:success?).length
+    project_allocations.funded.count
   end
 
   def completed_github_sponsored_projects_count
-    project_allocations.select(&:success?).map(&:funding_source).compact.select{|fs| fs.platform == 'github.com'}.length
+    project_allocations.funded.platform('github.com').count
   end
 
   def completed_open_collective_projects_count
-    project_allocations.select(&:success?).map(&:funding_source).compact.select{|fs| fs.platform == 'opencollective.com'}.length
+    project_allocations.funded.platform('opencollective.com').count
   end
 
   def completed_other_projects_count
-    project_allocations.select(&:success?).map(&:funding_source).compact.select(&:approved?).reject{|fs| ['opencollective.com', 'github.com'].include?(fs.platform) }.length
+    project_allocations.funded.platform(FundingSource::APPROVED_PLATFORMS - %w[opencollective.com github.com]).count
   end
 
   def latest?
