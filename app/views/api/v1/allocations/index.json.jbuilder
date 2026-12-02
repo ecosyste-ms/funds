@@ -50,7 +50,7 @@ json.funding_allocations @project_allocations do |pa|
   json.project_dependent_repos pa.project_dependent_repos
   json.project_dependent_packages pa.project_dependent_packages
   json.is_funding_rejected pa.project_funding_rejected
-  json.is_funding_allocation_success pa.success?
+  json.is_funding_allocation_success pa.funded? && !pa.project_funding_rejected
   if pa.funding_source.present?
     json.project_funding_source do
       json.url pa.funding_source.url

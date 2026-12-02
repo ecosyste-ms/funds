@@ -4,6 +4,13 @@ class ProjectAllocationEvent < ApplicationRecord
   belongs_to :allocation
   belongs_to :invitation, optional: true
 
+  after_save :refresh_transfer_funding, if: -> { [event_type, event_type_before_last_save].include?('payout_osc_collective') }
+  after_destroy :refresh_transfer_funding, if: -> { event_type == 'payout_osc_collective' }
+
+  def refresh_transfer_funding
+    ProjectAllocation.where(id: [project_allocation_id, project_allocation_id_before_last_save].compact).order(:id).each(&:refresh_payment_evidence)
+  end
+
   validates :event_type, presence: true
   validates :status, inclusion: { in: %w[success error pending], allow_nil: true }
 

@@ -29,7 +29,7 @@ module Api
                                             'projects.total_dependent_repos as project_dependent_repos, ' \
                                             'projects.total_dependent_packages as project_dependent_packages, ' \
                                             'projects.funding_rejected as project_funding_rejected'
-                                          ).reject { |pa| pa.project_url.nil? || @allocation.completed? && !pa.success? }
+                                          ).reject { |pa| pa.project_url.nil? || @allocation.completed? && (!pa.funded? || pa.project_funding_rejected) }
       end
     end
   end

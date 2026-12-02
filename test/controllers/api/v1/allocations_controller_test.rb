@@ -264,6 +264,23 @@ module Api
         assert_nil alloc2['funding_invitation']['invitation_rejected_at']
       end
 
+      test 'completed totals require a debit for the order created by the allocation' do
+        pa = @allocation.project_allocations.find_by!(project: @project0)
+        transaction = create(:transaction, fund: @fund, transaction_type: 'DEBIT', transaction_kind: 'BALANCE_TRANSFER',
+          currency: 'USD', amount: -202, account: @fs_opencollective.name, order: { 'id' => 'other-order' })
+        pa.log_event('payout_osc_collective', metadata: { response: { createOrder: { order: { id: 'linked-order' } } } })
+        @allocation.complete!
+        path = api_v1_fund_allocations_path(fund_slug: @fund.slug, month_year: @allocation.slug)
+        get path
+        assert_response :success
+        assert_equal 101.0, response.parsed_body.dig('allocation_details', 'total_funded_amount', 'value')
+
+        transaction.update!(order: { 'id' => 'linked-order' })
+        get path
+        assert_response :success
+        assert_equal 303.0, response.parsed_body.dig('allocation_details', 'total_funded_amount', 'value')
+      end
+
       test 'project index returns only completed funding allocations' do
         @allocation.complete!
 

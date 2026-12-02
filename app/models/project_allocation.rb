@@ -10,7 +10,8 @@ class ProjectAllocation < ApplicationRecord
   has_one :invitation, -> { order(Arel.sql("NULLIF(invitations.member_invitation_id, '') IS NULL"), id: :desc) }
   has_many :events, class_name: 'ProjectAllocationEvent'
 
-  after_save :refresh_funded!, if: -> { saved_change_to_id? || saved_change_to_paid_at? || saved_change_to_allocation_id? }
+  after_save :refresh_payment_evidence, if: -> { saved_changes.keys.intersect?(%w[id paid_at allocation_id funding_source_id amount_cents fund_id]) }
+  after_destroy :refresh_payment_evidence
 
   scope :with_funding_source, -> { where.not(funding_source_id: nil) }
   scope :with_approved_funding_source, -> { joins(:funding_source).where(funding_sources: { platform: FundingSource::APPROVED_PLATFORMS }) }
@@ -29,16 +30,29 @@ class ProjectAllocation < ApplicationRecord
   scope :expense_invites, -> { without_funding_source.funding_not_rejected }
   scope :proxy_collectives, -> { with_approved_funding_source.funding_not_rejected.not_platform('opencollective.com') }
 
+  def refresh_payment_evidence
+    groups = [[fund_id, amount_cents, paid_at], [fund_id_before_last_save, amount_cents_before_last_save, paid_at_before_last_save]]
+    groups.uniq.each do |fund, cents, time|
+      next unless time && time < LegacyTransfer::AUDIT_START
+      ProjectAllocation.where(fund_id: fund, amount_cents: cents, paid_at: time.utc.all_day)
+        .where.not(id: id).order(:id).each(&:refresh_funded!)
+    end
+    refresh_funded! unless destroyed?
+  end
+
   def refresh_funded!
     with_lock do
-      expense = Invitation.joins(:project_allocation)
-        .where(project_allocations: { allocation_id: allocation_id })
-        .where("invitations.project_allocation_id = :id OR (invitations.data->'aggregated_allocation_ids')::jsonb @> jsonb_build_array(CAST(:id AS bigint))", id: id)
-        .order(Arel.sql("NULLIF(invitations.member_invitation_id, '') IS NULL"), id: :desc)
-        .first
-
-      update_column(:funded, expense ? %w[APPROVED PAID].include?(expense.status) : paid?)
+      confirmed = Invitation::APPROVED_EXPENSE_STATUSES.include?(payment_status)
+      update_column(:funded, confirmed) unless funded? == confirmed
     end
+  end
+
+  def allocation_invitation
+    Invitation.joins(:project_allocation)
+      .where(project_allocations: { allocation_id: allocation_id })
+      .where("invitations.project_allocation_id = :id OR (invitations.data->'aggregated_allocation_ids')::jsonb @> jsonb_build_array(CAST(:id AS bigint))", id: id)
+      .order(Arel.sql("NULLIF(invitations.member_invitation_id, '') IS NULL"), id: :desc)
+      .first
   end
 
   def self.update_funding_sources
@@ -888,29 +902,31 @@ class ProjectAllocation < ApplicationRecord
     invitation.present? && invitation.accepted_at.present?
   end
 
-  def potential_transactions
-    Transaction.where(amount: -(amount_cents)/100.0)
+  def find_transaction
+    return unless amount_cents&.positive?
+
+    order_ids = events.successes.for_type('payout_osc_collective')
+      .select(Arel.sql("metadata #>> '{response,createOrder,order,id}'"))
+    debits = fund.transactions.expenses.where(transaction_kind: 'BALANCE_TRANSFER', currency: 'USD', amount: -amount_cents / 100.0)
+    debits.where("transactions.order->>'id' IN (?)", order_ids).first || LegacyTransfer.find(self, debits)
   end
 
-  def find_transaction
-    # if invitation use its data['legacyId']
-    if potential_transactions.length == 1
-      return potential_transactions.first
-    else
-      return unless funding_source.present?
-
-      potential_transactions.select{|t| t.account == funding_source.name }.first
+  def payment_status
+    expense = allocation_invitation
+    return expense.status if expense
+    return 'PAID' if find_transaction
+    if paid? && !approved_funding_source? && !events.for_type('payout_osc_collective').exists?
+      return 'PAID'
     end
+    nil
   end
 
   def status
-    return 'REJECTED' if funding_rejected?
-    return invitation.status if invitation.present?
-    return 'PAID' if find_transaction.present?
+    funding_rejected? ? 'REJECTED' : payment_status
   end
 
   def success?
-    ['APPROVED', 'PAID'].include?(status)
+    Invitation::APPROVED_EXPENSE_STATUSES.include?(status)
   end
 
   def log_event(event_type, status: 'success', message: nil, metadata: {}, invitation_record: nil)

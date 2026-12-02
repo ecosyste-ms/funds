@@ -849,7 +849,17 @@ class Fund < ApplicationRecord
       .order(total.desc, projects[:id].asc)
   end
 
+  def refresh_transfer_funding!(amounts: nil)
+    audited = ProjectAllocationEvent.where(fund_id: id, event_type: 'payout_osc_collective').select(:project_allocation_id)
+    oc_sources = FundingSource.where(platform: 'opencollective.com').select(:id)
+    legacy = project_allocations.where(funding_source_id: oc_sources, paid_at: ...ProjectAllocation::LegacyTransfer::AUDIT_START)
+    candidates = project_allocations.where(id: audited).or(legacy)
+    candidates = candidates.where(amount_cents: amounts) if amounts
+    candidates.find_each(&:refresh_funded!)
+  end
+
   def update_stats
+    refresh_transfer_funding!
     update(
       balance: current_balance,
       total_donation_amount_cents: (transactions.donations.sum(:amount) * 100).to_i,
