@@ -275,7 +275,7 @@ class Fund < ApplicationRecord
     else
       setup_opencollective_project
     end
-    setup_webhook
+    RegisterFundWebhookWorker.perform_async(id) if opencollective_project_id.present? && oc_webhook_id.blank?
     sync_transactions
     update_column(:last_synced_at, Time.zone.now)
   end
@@ -517,10 +517,17 @@ class Fund < ApplicationRecord
       { 'Content-Type' => 'application/json' }
     )
 
-    registration = JSON.parse(response.body).dig('data', 'registration') if response.success?
-    unless registration && registration['id'].present?
-      Rails.logger.warn("Open Collective webhook registration failed for fund #{id} (HTTP #{response.status})")
-      return
+    raise WebhookRateLimited.new(id, response.headers['Retry-After']) if response.status == 429
+
+    body = JSON.parse(response.body) if response.success?
+    errors = Array(body&.dig('errors'))
+    if errors.any? { |error| error['message'].to_s.include?('Too many webhook URL validations') }
+      raise WebhookRateLimited.new(id, response.headers['Retry-After'])
+    end
+
+    registration = body&.dig('data', 'registration')
+    unless errors.empty? && registration && registration['id'].present?
+      raise "Open Collective webhook registration failed for fund #{id} (HTTP #{response.status})"
     end
 
     update!(oc_webhook_id: registration['id']) if registration['id'] != oc_webhook_id
