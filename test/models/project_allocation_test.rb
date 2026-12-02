@@ -82,7 +82,7 @@ class ProjectAllocationTest < ActiveSupport::TestCase
 
   test "payout falls back to email invite when amount below funding source minimum" do
     funding_source = create(:funding_source, platform: 'github.com', url: 'https://github.com/sponsors/example', github_sponsors: { 'minimum_sponsorship_amount' => 100 })
-    project = create(:project, owner: { 'login' => 'example', 'email' => 'test@example.com' }, funding_source: funding_source)
+    project = create(:project, name: '日本語' * 80, owner: { 'login' => 'example', 'email' => 'test@example.com' }, funding_source: funding_source)
     pa = create(:project_allocation, project: project, funding_source: funding_source, amount_cents: 5000)
 
     # Stub the OC API call
@@ -94,12 +94,40 @@ class ProjectAllocationTest < ActiveSupport::TestCase
 
     pa.payout
 
-    # Should log the below_minimum event first
+    assert_requested(:post, /opencollective/, times: 1) do |request|
+      expense = JSON.parse(request.body).fetch('variables').fetch('expense')
+      assert_operator expense.fetch('description').bytesize, :<=, 255
+      assert_includes expense.fetch('items').first.fetch('description'), project.name
+      true
+    end
+    assert_equal '456', pa.reload.invitation.member_invitation_id.to_s
+
     below_min_event = pa.events.find_by(event_type: 'payout_below_minimum')
     assert_not_nil below_min_event
     assert_equal 'success', below_min_event.status
     assert_equal 5000, below_min_event.metadata['amount_cents']
     assert_equal 10000, below_min_event.metadata['minimum_cents']
+  end
+
+  test "individual vendor payout keeps the full project name on the invoice item" do
+    source = create(:funding_source, platform: 'github.com', url: 'https://github.com/sponsors/example')
+    project = create(:project, name: '日本語' * 80, funding_source: source)
+    pa = create(:project_allocation, project: project, funding_source: source, amount_cents: 10000)
+    vendor = create(:proxy_collective, name: source.url, website: source.url, payout_method: { 'id' => 'method-id' })
+    ProxyCollective.stubs(:find_or_create_by_website).with(source.url).returns(vendor)
+    stub_request(:post, /opencollective/).with { |req| JSON.parse(req.body)['query'].include?('createExpense') }.to_return do |request|
+      expense = JSON.parse(request.body).fetch('variables').fetch('expense')
+      assert_operator expense.fetch('description').bytesize, :<=, 255
+      assert_includes expense.fetch('items').first.fetch('description'), project.name
+      { body: { data: { createExpense: { id: '123', legacyId: 456, status: 'PENDING' } } }.to_json }
+    end
+    stub_request(:post, /opencollective/).with { |req| JSON.parse(req.body)['query'].include?('processExpense') }.to_return(
+      body: { data: { processExpense: { id: '123', status: 'APPROVED' } } }.to_json
+    )
+
+    pa.payout
+
+    assert_equal '456', pa.reload.invitation.member_invitation_id.to_s
   end
 
   test "payout_via_email_invite skips when funding rejected" do

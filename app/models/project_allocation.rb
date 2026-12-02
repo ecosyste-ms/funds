@@ -1,4 +1,6 @@
 class ProjectAllocation < ApplicationRecord
+  EXPENSE_TITLE_MAX_BYTES = 255
+
   include OpenCollectiveApi
 
   belongs_to :project
@@ -226,7 +228,7 @@ class ProjectAllocation < ApplicationRecord
 
     variables = {
       expense: {
-        description: "#{fund.name} Ecosystem allocation for #{project.to_s}",
+        description: email_invite_expense_title,
         currency: "USD",
         type: "INVOICE",
         payee: {
@@ -235,7 +237,7 @@ class ProjectAllocation < ApplicationRecord
         },
         items: [
           {
-            description: expense_invite_title,
+            description: expense_invite_item_title,
             longDescription: expense_invite_description,
             amount: amount_cents,
             currency: "USD"
@@ -392,7 +394,7 @@ class ProjectAllocation < ApplicationRecord
     variables = {
       account: { slug: fund.oc_project_slug },
       expense: {
-        description: "#{fund.name} Ecosystem Funds Sponsorship for #{project_names}",
+        description: "#{fund.name} Ecosystem Funds Sponsorship for #{project_names}".truncate_bytes(EXPENSE_TITLE_MAX_BYTES),
         longDescription: description,
         currency: "USD",
         type: "INVOICE",
@@ -501,7 +503,7 @@ class ProjectAllocation < ApplicationRecord
 
     variables = {
       expense: {
-        description: "#{fund.name} Ecosystem allocation for #{project.to_s}",
+        description: email_invite_expense_title,
         currency: "USD",
         type: "INVOICE",
         payee: {
@@ -510,7 +512,7 @@ class ProjectAllocation < ApplicationRecord
         },
         items: [
           {
-            description: expense_invite_title,
+            description: expense_invite_item_title,
             longDescription: expense_invite_description,
             amount: amount_cents,
             currency: "USD"
@@ -582,7 +584,15 @@ class ProjectAllocation < ApplicationRecord
     response_body['data']['createOrder']
   end
 
+  def email_invite_expense_title
+    "#{fund.name} Ecosystem allocation for #{project}".truncate_bytes(EXPENSE_TITLE_MAX_BYTES)
+  end
+
   def expense_invite_title
+    expense_invite_item_title.truncate_bytes(EXPENSE_TITLE_MAX_BYTES)
+  end
+
+  def expense_invite_item_title
     "#{fund.name} Ecosystem Funds Sponsorship Invitation for #{project.name}"
   end
 

@@ -115,7 +115,7 @@ class AllocationTest < ActiveSupport::TestCase
 
     project1 = Project.create!(
       url: 'https://github.com/dtolnay/syn',
-      name: 'syn',
+      name: '日本語' * 35,
       licenses: ['mit'],
       registry_names: ['crates.io'],
       repository: { 'archived' => false },
@@ -125,7 +125,7 @@ class AllocationTest < ActiveSupport::TestCase
 
     project2 = Project.create!(
       url: 'https://github.com/dtolnay/serde',
-      name: 'serde',
+      name: 'serde' * 20,
       licenses: ['mit'],
       registry_names: ['crates.io'],
       repository: { 'archived' => false },
@@ -135,7 +135,7 @@ class AllocationTest < ActiveSupport::TestCase
 
     project3 = Project.create!(
       url: 'https://github.com/dtolnay/anyhow',
-      name: 'anyhow',
+      name: 'anyhow' * 16,
       licenses: ['mit'],
       registry_names: ['crates.io'],
       repository: { 'archived' => false },
@@ -181,7 +181,17 @@ class AllocationTest < ActiveSupport::TestCase
     create_expense_calls = expense_requests.select { |r| r['query'].include?('createExpense') }
     assert_equal 1, create_expense_calls.length, "Expected 1 aggregated expense but got #{create_expense_calls.length} individual ones"
 
-    total_amount = create_expense_calls.first['variables']['expense']['items'].sum { |i| i['amount'] }
+    expense = create_expense_calls.first['variables']['expense']
+    assert_operator expense['description'].bytesize, :<=, 255
+    assert_predicate expense['description'], :valid_encoding?
+    assert expense['description'].start_with?(@fund.name)
+    assert expense['description'].end_with?('…')
+    assert_equal expense['longDescription'], expense['items'].first['description']
+    assert_includes expense['longDescription'], proxy_collective.website
+    assert expense['longDescription'].end_with?(@fund.name)
+    [project1, project2, project3].each { |project| assert_includes expense['longDescription'], project.name }
+
+    total_amount = expense['items'].sum { |i| i['amount'] }
     assert_equal 59900, total_amount, "Expected aggregated amount of 59900 cents"
   end
 
