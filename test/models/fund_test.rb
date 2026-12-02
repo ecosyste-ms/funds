@@ -54,6 +54,31 @@ class FundTest < ActiveSupport::TestCase
     assert_requested update_request, times: 1
   end
 
+  test 'webhook updates stop on malformed JSON and resume at the reported fund' do
+    first, failed, last = %w[first failed last].map do |name|
+      create(:fund, opencollective_project_id: "project-#{name}", oc_webhook_id: "hook-#{name}")
+    end
+    updates = []
+    stub_request(:post, %r{/api/graphql/v2}).to_return do |req|
+      id = JSON.parse(req.body).dig('variables', 'webhook', 'id')
+      updates << id
+      body = id == failed.oc_webhook_id && updates.count(id) == 1 ? 'invalid JSON' : { data: { registration: { id: id } } }.to_json
+      { status: 200, body: body }
+    end
+    Rails.application.load_tasks unless Rake::Task.task_defined?('funds:update_webhook_urls')
+    task = Rake::Task['funds:update_webhook_urls']
+    task.reenable
+
+    error = assert_raises(RuntimeError) { task.invoke(first.id) }
+    assert_equal "Could not update webhook for fund #{failed.id}", error.message
+    assert_kind_of JSON::ParserError, error.cause
+    assert_equal [first.oc_webhook_id, failed.oc_webhook_id], updates
+
+    task.reenable
+    task.invoke(failed.id)
+    assert_equal [first.oc_webhook_id, failed.oc_webhook_id, failed.oc_webhook_id, last.oc_webhook_id], updates
+  end
+
   {
     'topic' => { primary_topic: 'testing', registry_name: nil },
     'registry' => { primary_topic: nil, registry_name: 'npm' }
