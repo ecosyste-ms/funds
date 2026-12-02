@@ -317,11 +317,11 @@ class ProjectAllocation < ApplicationRecord
     variables = {
       account: { slug: fund.oc_project_slug },
       expense: {
-        description: "#{fund.name} Ecosystem Funds Sponsorship for #{project_names}",
+        description: "#{fund.name} Ecosystem Funds Sponsorship for #{project_names}".truncate_bytes(255),
         longDescription: description,
         currency: "USD",
         type: "INVOICE",
-        items: [{ amount: amount_cents, description: description }],
+        items: [{ amount: amount_cents, description: description.truncate_bytes(255) }],
         payee: {
           slug: vendor.slug
         },
