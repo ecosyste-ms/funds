@@ -29,6 +29,10 @@
       "schedule": "0 0 * * *"
     },
     {
+      "command": "bundle exec rake funds:sync_open_expenses",
+      "schedule": "0 5 * * *"
+    },
+    {
       "command": "bundle exec rake funds:reconcile_payouts",
       "schedule": "0 6 * * *"
     },

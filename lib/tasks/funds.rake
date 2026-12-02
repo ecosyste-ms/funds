@@ -32,6 +32,11 @@ namespace :funds do
     Allocation.not_completed.find_each(&:send_invitations)
   end
 
+  desc 'Refresh the status of every Open Collective expense that has not reached a final state'
+  task sync_open_expenses: :environment do
+    Invitation.sync_open_expenses
+  end
+
   desc 'Resolve pending payout attempts against Open Collective by their reference'
   task reconcile_payouts: :environment do
     PayoutReconciliation.run
@@ -50,8 +55,9 @@ namespace :funds do
         .where(allocation_id: Allocation.not_completed.select(:id)).order(:id).to_a
       export_held = pending.flat_map { |export| export.plan.fetch('groups').pluck('allocation_id') }
       held = (export_held + attempts.map(&:allocation_id)).uniq
-      Invitation.joins(:project_allocation).where.not(project_allocations: { allocation_id: held }).delete_expired
-      Allocation.not_completed.where.not(id: held).each do |allocation|
+      unresolved = Invitation.joins(:project_allocation).where.not(project_allocations: { allocation_id: held }).delete_expired
+      draft_held = Allocation.not_completed.where(id: unresolved).pluck(:id)
+      Allocation.not_completed.where.not(id: held + draft_held).each do |allocation|
         allocation.complete!.each do |pa|
           puts "Allocation #{allocation.id} closed with project allocation #{pa.id} unpaid (#{pa.amount_cents} cents)"
         end
@@ -59,6 +65,7 @@ namespace :funds do
       reasons = []
       reasons << "unpublished payouts: #{pending.map(&:payout_date).join(', ')}" if export_held.any?
       reasons << "pending payout attempts: #{attempts.map(&:payout_reference).join(', ')}" if attempts.any?
+      reasons << "expired drafts that could not be confirmed and deleted in allocations #{draft_held.join(', ')}" if draft_held.any?
       if reasons.any?
         raise GithubSponsorsExport::ReconciliationError, "Month-end close held allocations for #{reasons.join('; ')}"
       end

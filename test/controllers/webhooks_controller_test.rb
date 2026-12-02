@@ -67,12 +67,30 @@ class WebhooksControllerTest < ActionDispatch::IntegrationTest
 
   test "expense status changes schedule a sync" do
     invitation = create(:invitation, member_invitation_id: '277913')
-    %w[updated approved unapproved rejected unpaid processing scheduledForPayment reApprovalRequested error invite.declined].each do |event|
+    %w[updated approved unapproved rejected deleted unpaid processing scheduledForPayment reApprovalRequested error invite.declined].each do |event|
       SyncInviteWorker.clear
       post invitation.fund.webhook_url, params: { type: "collective.expense.#{event}", data: { expense: { id: 277913 } } }, as: :json
       assert_response :success
       assert_equal [[invitation.id]], SyncInviteWorker.jobs.map { |job| job['args'] }, event
     end
+  end
+
+  test "a deletion webhook marks a rejected expense deleted once" do
+    invitation = create(:invitation, member_invitation_id: '277915', status: 'REJECTED', data: { 'id' => 'expense', 'status' => 'REJECTED' })
+    stub_request(:post, /graphql\/v2/).to_return(body: { data: { expense: nil } }.to_json)
+
+    2.times do
+      post invitation.fund.webhook_url, params: { type: 'collective.expense.deleted', data: { expense: { id: 277915 } } }, as: :json
+      assert_response :success
+      SyncInviteWorker.drain
+    end
+
+    first_deleted_at = invitation.reload.deleted_at
+    assert_equal 'DELETED', invitation.status
+    assert_equal 1, invitation.events.for_type('expense_deleted').count
+    assert_equal 'REJECTED', invitation.events.for_type('expense_deleted').sole.metadata['old_status']
+    travel(1.day) { invitation.sync }
+    assert_equal first_deleted_at, invitation.reload.deleted_at
   end
 
   test "shared expense webhook refreshes every member and the public funding totals" do
