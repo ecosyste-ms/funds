@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_03_120100) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_02_123500) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "citext"
   enable_extension "pg_catalog.plpgsql"
@@ -69,6 +69,17 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_03_120100) do
     t.integer "transactions_count", default: 0
     t.datetime "updated_at", null: false
     t.string "wikipedia_url"
+  end
+
+  create_table "github_sponsors_exports", force: :cascade do |t|
+    t.date "payout_date", null: false
+    t.jsonb "plan", null: false
+    t.jsonb "receipts", default: {}, null: false
+    t.text "failure_reason"
+    t.text "csv_data"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["payout_date"], name: "index_github_sponsors_exports_on_payout_date", unique: true
   end
 
   create_table "invitations", force: :cascade do |t|

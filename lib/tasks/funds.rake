@@ -13,8 +13,11 @@ namespace :funds do
   end
 
   task payout: :environment do
-    Allocation.not_completed.find_each(&:payout)
-    AllocationMailer.github_sponsors_csv("benjam@opencollective.com").deliver_now
+    date = Date.current
+    export = GithubSponsorsExport.find_by(payout_date: date) || GithubSponsorsExport.run!(date)
+    raise "GitHub Sponsors payout #{date} requires reconciliation: #{export.failure_reason.presence || 'run incomplete'}" unless export.csv_data
+
+    AllocationMailer.github_sponsors_csv("benjam@opencollective.com", export).deliver_now
   end
 
   task complete_allocations: :environment do

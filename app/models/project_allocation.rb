@@ -305,11 +305,8 @@ class ProjectAllocation < ApplicationRecord
           currency
           description
           legacyId
-          payee {
-            ... on Collective {
-              slug
-            }
-          }
+          account { slug }
+          payee { name slug }
         }
       }
     GQL
