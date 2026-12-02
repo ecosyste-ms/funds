@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_02_123500) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_02_150000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "citext"
   enable_extension "pg_catalog.plpgsql"
@@ -29,6 +29,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_02_123500) do
     t.datetime "updated_at", null: false
     t.json "weights"
     t.integer "year"
+    t.bigint "balance_cents"
+    t.bigint "committed_cents"
     t.index ["fund_id"], name: "index_allocations_on_fund_id"
   end
 

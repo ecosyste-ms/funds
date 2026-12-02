@@ -191,41 +191,86 @@ class Fund < ApplicationRecord
     current_balance * 100
   end
 
-  def allocate_to_projects
-    return unless possible_projects&.any?
-    return if allocations.exists?(year: Time.zone.now.year, month: Time.zone.now.month)
+  class AllocationError < StandardError; end
 
-    unless has_funds_for_allocation?
-      Rails.logger.info "Fund #{slug}: balance #{current_balance_cents} below minimum #{minimum_for_allocation_cents}, recording skipped allocation"
-      record_skipped_allocation if allocations.completed.exists?
+  # Money promised to open expenses or to payouts with an unknown outcome is still in the
+  # ledger balance until Open Collective pays it, so it is held back from new allocations.
+  # Any status other than a final one counts, including a missing status.
+  def committed_cents
+    Fund.transaction(isolation: :repeatable_read) do
+      covered = Set.new
+      expense_amounts = {}
+      Invitation.joins(:project_allocation).where(project_allocations: { fund_id: id })
+        .not_deleted.where.not(member_invitation_id: [nil, '']).preload(:project_allocation).find_each do |invitation|
+        next if Invitation::FINAL_EXPENSE_STATUSES.include?(invitation.status)
+        next if expense_amounts.key?(invitation.member_invitation_id)
+
+        owner = invitation.project_allocation
+        member_ids = Array(invitation.data&.dig('aggregated_allocation_ids')).presence || [owner.id]
+        members = project_allocations.where(allocation_id: owner.allocation_id, id: member_ids | [owner.id]).to_a
+        amount = invitation.data&.dig('amount')
+        expense_amounts[invitation.member_invitation_id] = amount.is_a?(Integer) ? amount : members.sum { |pa| pa.amount_cents.to_i }
+        covered.merge(members.map(&:id))
+      end
+      total = expense_amounts.values.sum
+
+      ProjectAllocationEvent.where(fund_id: id, event_type: ProjectAllocationEvent::ATTEMPT_EVENTS, status: 'pending').find_each do |attempt|
+        ids = Array(attempt.metadata&.dig('allocation_ids')).map(&:to_i)
+        next if ids.empty? || ids.all? { |pa_id| covered.include?(pa_id) }
+
+        amount = attempt.metadata&.dig('amount_cents')
+        total += amount.is_a?(Integer) ? amount : project_allocations.where(id: ids).sum(:amount_cents)
+        covered.merge(ids)
+      end
+
+      # An allocation held open past month-end close still pays its unpaid projects on the next run.
+      total + project_allocations.unpaid.joins(:allocation, :project).where(allocations: { completed_at: nil })
+        .where(projects: { funding_rejected: [false, nil] }).where.not(id: covered.to_a).sum(:amount_cents)
+    end
+  end
+
+  def allocation_due?
+    possible_projects&.any? && !allocations.exists?(year: Time.zone.now.year, month: Time.zone.now.month)
+  end
+
+  # Pass a committed amount read before the ledger import, so an expense paid in between is
+  # subtracted twice rather than released before its debit is imported.
+  def allocate_to_projects(committed: nil)
+    return unless allocation_due?
+
+    balance = (current_balance * 100).round
+    committed ||= committed_cents
+    available = balance - committed
+    if available < minimum_for_allocation_cents
+      Rails.logger.info "Fund #{slug}: balance #{balance} less committed #{committed} below minimum #{minimum_for_allocation_cents}, recording skipped allocation"
+      record_skipped_allocation(balance_cents: balance, committed_cents: committed) if allocations.completed.exists?
       return
     end
 
-    allocate(current_balance_cents)
+    allocate(available, balance_cents: balance, committed_cents: committed)
   end
 
-  def record_skipped_allocation
+  def record_skipped_allocation(balance_cents: nil, committed_cents: nil)
     allocations.create!(
       year: Time.zone.now.year,
       month: Time.zone.now.month,
       total_cents: 0,
       funded_projects_count: 0,
+      balance_cents: balance_cents,
+      committed_cents: committed_cents,
       completed_at: Time.zone.now
     )
   end
 
-  def has_funds_for_allocation?
-    current_balance_cents >= minimum_for_allocation_cents
-  end
-
-  def allocate(total_cents)
+  def allocate(total_cents, balance_cents: nil, committed_cents: nil)
     return unless possible_projects.any?
     return if total_cents < minimum_for_allocation_cents
-    
+
     allocations = Allocation.where(fund_id: id, year: Time.zone.now.year, month: Time.zone.now.month)
     return if allocations.any?
 
-    allocations = Allocation.create!(fund_id: id, year: Time.zone.now.year, month: Time.zone.now.month, total_cents: total_cents)
+    allocations = Allocation.create!(fund_id: id, year: Time.zone.now.year, month: Time.zone.now.month, total_cents: total_cents,
+      balance_cents: balance_cents, committed_cents: committed_cents)
     allocations.calculate_funded_projects
   end
 
