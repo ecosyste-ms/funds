@@ -61,7 +61,7 @@ class WebhooksControllerTest < ActionDispatch::IntegrationTest
       data: { 'aggregated_allocation_ids' => [first.id, second.id, unrelated.id] })
     request = stub_request(:post, /graphql\/v2/)
       .with { |req| JSON.parse(req.body).dig('variables', 'id') == '277914' }
-      .to_return(body: { data: { expense: { id: 'shared-expense', status: 'PAID' } } }.to_json)
+      .to_return(body: { data: { expense: { id: 'shared-expense', legacyId: 277914, status: 'PAID' } } }.to_json)
 
     post '/webhooks', params: { type: 'collective.expense.paid', data: { expense: { id: 277914 } } }, as: :json
     assert_response :success
@@ -81,7 +81,7 @@ class WebhooksControllerTest < ActionDispatch::IntegrationTest
 
     stub_request(:post, /graphql\/v2/)
       .with { |req| JSON.parse(req.body).dig('variables', 'id') == '277914' }
-      .to_return(body: { data: { expense: { id: 'shared-expense', status: 'PENDING' } } }.to_json)
+      .to_return(body: { data: { expense: { id: 'shared-expense', legacyId: 277914, status: 'PENDING' } } }.to_json)
     post '/webhooks', params: { type: 'collective.expense.unapproved', data: { expense: { id: 277914 } } }, as: :json
     assert_response :success
     SyncInviteWorker.drain

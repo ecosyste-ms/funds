@@ -1,5 +1,7 @@
 class Admin::AllocationsController < Admin::ApplicationController
-  skip_before_action :require_basic_auth, only: [:github_sponsors, :github_sponsors_history], unless: -> { request.format.json? }
+  skip_before_action :require_basic_auth, if: -> {
+    %w[github_sponsors github_sponsors_history].include?(action_name) && !request.format.json?
+  }
   
   def github_sponsors
     if params[:date].blank?

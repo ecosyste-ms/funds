@@ -280,13 +280,13 @@ class Allocation < ApplicationRecord
 
   def payout(export: nil)
     records = project_allocations.preload(:project, :funding_source).to_a
-    proxies, others = records.partition(&:is_proxy_collective?)
-    eligible = proxies.reject(&:paid?).reject(&:funding_rejected?)
     if export
-      export.verify_allocation!(self, eligible.select { |pa| pa.funding_source.platform == 'github.com' })
+      planned_ids = export.pay_planned_groups!(self, records.index_by(&:id))
+      records.reject! { |pa| planned_ids.include?(pa.id) }
     end
+    proxies, others = records.partition(&:is_proxy_collective?)
     others.each(&:payout)
-    payout_proxy_collectives(eligible, export: export)
+    payout_proxy_collectives(proxies.reject(&:paid?).reject(&:funding_rejected?), skip_sponsors: export.present?)
   end
 
   def payout_open_source_collectives
@@ -297,7 +297,7 @@ class Allocation < ApplicationRecord
     project_allocations.select(&:is_non_osc_collective?).each(&:payout)
   end
 
-  def payout_proxy_collectives(proxy_allocations = nil, export: nil)
+  def payout_proxy_collectives(proxy_allocations = nil, skip_sponsors: false)
     proxy_allocations ||= project_allocations.includes(:funding_source, :project)
       .select(&:is_proxy_collective?)
       .reject(&:paid?)
@@ -309,18 +309,8 @@ class Allocation < ApplicationRecord
       minimum_cents = funding_source.minimum_donation_ammount_cents
 
       if total_cents >= minimum_cents
-        # Aggregated amount meets minimum - send via proxy collective
-        puts "  Sending aggregated #{allocations.length} projects (#{total_cents} cents) to #{funding_source.url}"
-        result = allocations.first.send_aggregated_proxy_payout(allocations, total_cents)
-        if result
-          transaction do
-            export.record_expense!(allocations, result) if export && funding_source.platform == 'github.com'
-            allocations.each { |pa| pa.update!(paid_at: Time.now) }
-            allocations.each { |pa| pa.log_event('payout_completed', message: "Sent via aggregated proxy collective: #{funding_source.name}") }
-          end
-        else
-          allocations.each { |pa| pa.log_event('payout_failed', status: 'error', message: "Failed aggregated proxy payout") }
-        end
+        next if skip_sponsors && funding_source.platform == 'github.com'
+        pay_proxy_group(allocations, total_cents)
       else
         # Still below minimum even after aggregating - fall back to email invites
         puts "  Aggregated total (#{total_cents} cents) still below minimum (#{minimum_cents} cents) for #{funding_source.url}"
@@ -334,6 +324,19 @@ class Allocation < ApplicationRecord
           })
           pa.payout_via_email_invite
         end
+      end
+    end
+  end
+
+  def pay_proxy_group(projects, total_cents, export: nil)
+    expense = projects.first.send_aggregated_proxy_payout(projects, total_cents, verify_receipt: export.present?)
+    return unless expense
+
+    transaction do
+      export.record_expense!(projects, expense) if export
+      projects.each do |pa|
+        pa.update!(paid_at: Time.current)
+        pa.log_event('payout_completed', invitation_record: expense, message: "Sent via aggregated proxy collective: #{pa.funding_source.name}")
       end
     end
   end
