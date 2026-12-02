@@ -1,4 +1,17 @@
 namespace :funds do
+  desc 'Update registered Open Collective webhooks to use the signed callback URL'
+  task :update_webhook_urls, [:start_id] => :environment do |_task, args|
+    Fund.with_project.where.not(oc_webhook_id: [nil, '']).find_each(start: args[:start_id]) do |fund|
+      failure = "Could not update webhook for fund #{fund.id}"
+      begin
+        updated = fund.setup_webhook(update_existing: true)
+      rescue StandardError
+        raise failure
+      end
+      raise failure unless updated
+    end
+  end
+
   task sync_least_recent: :environment do
     Fund.sync_least_recently_synced
   end

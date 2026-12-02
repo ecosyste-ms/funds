@@ -680,26 +680,34 @@ class Project < ApplicationRecord
   end
 
   def clean_funding_links(links)
-    links.grep(String).reject do |link|
-      begin
-        link.strip!
-        link = "https://#{link}" unless link =~ /\Ahttps?:\/\//
-        uri = URI.parse(link)
-        invalid_url = !(uri.is_a?(URI::HTTP) || uri.is_a?(URI::HTTPS))
-        
-        if link.include?('github.com/sponsors/')
-          username = link.split('/').last
-          invalid_github_sponsor = !FundingSource.github_sponsors_logins.include?(username.downcase)
-        else
-          invalid_github_sponsor = false
-        end
-        
-        non_sponsor_github_link = link.include?('github.com') && !link.include?('github.com/sponsors')
-        invalid_url || non_sponsor_github_link || invalid_github_sponsor
-      rescue URI::InvalidURIError
-        true
+    links.grep(String).filter_map do |link|
+      uri = funding_uri(link)
+      next unless uri
+      if funding_host(uri) == 'github.com'
+        login = github_sponsor_login(uri)
+        next unless login && FundingSource.github_sponsors_logins.include?(login)
       end
+
+      uri.to_s
     end
+  end
+
+  def funding_uri(link)
+    value = link.to_s.strip
+    value = "https://#{value}" unless value.match?(/\A[a-z][a-z0-9+.-]*:/i)
+    uri = URI.parse(value)
+    uri if uri.is_a?(URI::HTTP) && uri.host.present? && !uri.userinfo
+  rescue URI::InvalidURIError
+    nil
+  end
+
+  def funding_host(uri)
+    uri.host.downcase.delete_prefix('www.')
+  end
+
+  def github_sponsor_login(uri)
+    return unless uri && funding_host(uri) == 'github.com' && uri.port == uri.default_port
+    uri.path[%r{\A/sponsors/([a-z0-9_-]+)/?\z}i, 1]&.downcase
   end
 
   def package_funding_links
@@ -774,9 +782,12 @@ class Project < ApplicationRecord
   end
 
   def extract_funding_domain(url)
-    URI.parse(url).host.gsub(/^www\./, '').gsub('paypal.me', 'paypal.com')
-  rescue
-    nil
+    uri = funding_uri(url)
+    return unless uri
+    host = funding_host(uri)
+    return "#{host}:#{uri.port}" if uri.port != uri.default_port
+    return if host == 'github.com' && !github_sponsor_login(uri)
+    host == 'paypal.me' ? 'paypal.com' : host
   end
 
   def unique_funding_domains
@@ -785,28 +796,25 @@ class Project < ApplicationRecord
 
   def preferred_funding_platform
     # pick the first funding platform from unique_funding_domains, preferring opencollective.com, otherwise prefer github.com if it's there
-    unique_funding_domains.find{|d| d == 'opencollective.com' } || unique_funding_domains.find{|d| d == 'github.com' } || unique_funding_domains.first || 'Unknown'
+    domains = unique_funding_domains
+    %w[opencollective.com github.com].find { |domain| domains.include?(domain) } || domains.first || 'Unknown'
+  end
+
+  def link_for_preferred_platform
+    platform = preferred_funding_platform
+    funding_links.find { |link| extract_funding_domain(link) == platform }
   end
 
   def preferred_funding_link
-    link = funding_links.find{|u| u.include?(preferred_funding_platform) }
-    if link.present? && link.include?('github.com/sponsors')
-      # check to see if there is an Open Collective alternative
-      name = link.split('/').last
-      if FundingSource.has_open_collective_alternative?(name)
-        oc_name = FundingSource.open_collective_github_sponsors_mapping[name]
-        return "https://opencollective.com/#{oc_name}"
-      else
-        link
-      end
-    else
-      link
-    end
+    link = link_for_preferred_platform
+    login = github_sponsor_login(funding_uri(link))
+    collective = FundingSource.open_collective_github_sponsors_mapping[login] if login
+    collective.present? ? "https://opencollective.com/#{collective}" : link
   end
 
   # preferred_funding_link can fetch the Open Collective mapping
   def stored_preferred_funding_link
-    funding_source&.url || funding_links.find { |link| link.include?(preferred_funding_platform) }
+    funding_source&.url || link_for_preferred_platform
   end
 
   def stored_preferred_funding_platform
@@ -819,14 +827,19 @@ class Project < ApplicationRecord
 
   def open_collective_alternative
     return unless open_collective_match.present?
-    return unless funding_links.any? { |link| link.include?('github.com/sponsors') }
+    return unless funding_links.any? { |link| github_sponsor_login(funding_uri(link)) }
     return if funding_links.include?(open_collective_match)
 
     open_collective_match
   end
 
   def readme_funding_links
-    urls = readme_urls.select{|u| funding_domains.any?{|d| u.include?(d) } || u.include?('github.com/sponsors') }.reject{|u| ['.svg', '.png'].include? File.extname(URI.parse(u).path) }
+    urls = readme_urls.select do |url|
+      uri = funding_uri(url)
+      next unless uri && !%w[.svg .png].include?(File.extname(uri.path))
+      host = funding_host(uri)
+      funding_domains.any? { |domain| host == domain || host.end_with?(".#{domain}") } || github_sponsor_login(uri)
+    end
     # remove anchors
     urls = urls.map{|u| u.gsub(/#.*$/, '') }.uniq
     # remove sponsor/9/website from Open Source Collective urls

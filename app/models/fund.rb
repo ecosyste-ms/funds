@@ -443,46 +443,72 @@ class Fund < ApplicationRecord
     file.unlink if file
   end
 
+  LOGO_HOSTS = %w[explore-feed.github.com github.com avatars.githubusercontent.com raw.githubusercontent.com].freeze
+  MAX_LOGO_BYTES = 5.megabytes
+
   def download_image(url)
-    return nil if url.blank?
-  
-    begin
-      tempfile = Tempfile.new(['logo', '.png'])
-      URI.open(url) do |image|
-        tempfile.binmode
-        tempfile.write(image.read)
+    return if url.blank?
+
+    file = Tempfile.new(['logo', '.png'], binmode: true)
+    fetch_logo(URI.parse(url), file, redirects_left: 3)
+    file.rewind
+    file
+  rescue URI::Error, IOError, SystemCallError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError, Net::HTTPBadResponse
+    file&.close!
+    nil
+  end
+
+  def fetch_logo(uri, file, redirects_left:)
+    unless uri.is_a?(URI::HTTPS) && LOGO_HOSTS.include?(uri.host&.downcase) && uri.port == 443 && !uri.userinfo
+      raise IOError, 'Unsupported logo URL'
+    end
+
+    Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 5, read_timeout: 10) do |http|
+      http.max_retries = 0
+      http.request_get(uri.request_uri) do |response|
+        case response
+        when Net::HTTPRedirection
+          location = response['location']
+          raise IOError, 'Invalid logo redirect' if redirects_left.zero? || location.blank?
+          return fetch_logo(uri.merge(location), file, redirects_left: redirects_left - 1)
+        when Net::HTTPSuccess
+          response.read_body do |chunk|
+            raise IOError, 'Logo too large' if file.pos + chunk.bytesize > MAX_LOGO_BYTES
+            file.write(chunk)
+          end
+        else
+          raise IOError, 'Logo download failed'
+        end
       end
-      tempfile.rewind
-      tempfile
-    rescue => e
-      puts "Failed to download image: #{e.message}"
-      nil
     end
   end
 
-  def setup_webhook
+  def webhook_url
+    Rails.application.routes.url_helpers.webhooks_url(
+      host: 'funds.ecosyste.ms', protocol: 'https', token: signed_id(purpose: :opencollective_webhook)
+    )
+  end
+
+  def setup_webhook(update_existing: false)
     return if opencollective_project_id.blank?
-    return if oc_webhook_id.present?
+    return if oc_webhook_id.present? && !update_existing
+
+    if oc_webhook_id.present?
+      operation = 'updateWebhook'
+      input = 'WebhookUpdateInput'
+      webhook = { id: oc_webhook_id }
+    else
+      operation = 'createWebhook'
+      input = 'WebhookCreateInput'
+      webhook = { account: { id: opencollective_project_id, slug: oc_project_slug } }
+    end
 
     query = <<~GRAPHQL
-      mutation ($webhook: WebhookCreateInput!) {
-        createWebhook(webhook: $webhook) {
-          id
-          legacyId
-          activityType
-          webhookUrl
-        }
+      mutation ($webhook: #{input}!) {
+        registration: #{operation}(webhook: $webhook) { id }
       }
     GRAPHQL
-
-    variables = {
-      webhook: {
-        account: { id: opencollective_project_id, slug: oc_project_slug },
-        activityType: "ACTIVITY_ALL",
-        webhookUrl: "https://funds.ecosyste.ms/webhooks"
-      }
-    } 
-
+    variables = { webhook: webhook.merge(activityType: "ACTIVITY_ALL", webhookUrl: webhook_url) }
     payload = { query: query, variables: variables }.to_json
 
     response = Faraday.post(
@@ -491,21 +517,14 @@ class Fund < ApplicationRecord
       { 'Content-Type' => 'application/json' }
     )
 
-    puts "Response status: #{response.status}"
-    puts "Response body: #{response.body}"
-
-    response_data = JSON.parse(response.body)
-
-    if response_data['errors']
-      puts "GraphQL Errors: #{response_data['errors']}"
-    else
-      webhook_data = response_data['data']['createWebhook']
-      puts "Webhook created! ID: #{webhook_data['id']}, URL: #{webhook_data['webhookUrl']}"
-      self.oc_webhook_id = webhook_data['id']
-      save
-      return webhook_data
+    registration = JSON.parse(response.body).dig('data', 'registration') if response.success?
+    unless registration && registration['id'].present?
+      Rails.logger.warn("Open Collective webhook registration failed for fund #{id} (HTTP #{response.status})")
+      return
     end
 
+    update!(oc_webhook_id: registration['id']) if registration['id'] != oc_webhook_id
+    registration
   end
 
   def total_donations

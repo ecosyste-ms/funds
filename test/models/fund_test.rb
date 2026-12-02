@@ -1,6 +1,84 @@
 require "test_helper"
+require "rake"
 
 class FundTest < ActiveSupport::TestCase
+  test 'project setup uploads the logo after an allowed redirect' do
+    fund = create(:fund, github_url: 'https://github.com/example/project')
+    stub_request(:get, 'https://github.com/example.png')
+      .to_return(status: 302, headers: { 'Location' => 'https://avatars.githubusercontent.com/example.png' })
+    stub_request(:get, 'https://avatars.githubusercontent.com/example.png').to_return(body: 'example-image-bytes')
+    stub_request(:post, %r{/api/graphql/v2}).with { |req| req.body.include?('example-image-bytes') }
+      .to_return(body: { data: { createProject: { id: 'oc-project' } } }.to_json)
+    stub_request(:post, %r{/api/graphql/v2}).with { |req| req.body.include?('updateSocialLinks') }
+      .to_return(body: { data: { updateSocialLinks: [] } }.to_json)
+
+    fund.setup_opencollective_project
+    assert_equal 'oc-project', fund.reload.opencollective_project_id
+  end
+
+  test 'project setup skips unsupported logo sources, off-host redirects and oversized images' do
+    fund = create(:fund)
+    redirect = 'https://explore-feed.github.com/topics/redirect.png'
+    large = 'https://explore-feed.github.com/topics/large.png'
+    stub_request(:get, redirect).to_return(status: 302, headers: { 'Location' => 'https://example.org/logo.png' })
+    stub_request(:get, large).to_return(body: 'x' * (Fund::MAX_LOGO_BYTES + 1))
+    [Rails.root.join('Gemfile').to_s, 'http://github.com/logo.png', redirect, large].each do |url|
+      fund.topic_logo_url = url
+      assert_nil fund.setup_opencollective_project
+    end
+    assert_not_requested :get, 'https://example.org/logo.png'
+    assert_not_requested :post, %r{/api/graphql/v2}
+  end
+
+  test 'webhook registration creates and updates the same callback with a fund-scoped token' do
+    fund = create(:fund, opencollective_project_id: 'oc-project')
+    create_request = stub_request(:post, %r{/api/graphql/v2}).with do |req|
+      body = JSON.parse(req.body)
+      hook = body.dig('variables', 'webhook')
+      body['query'].include?('createWebhook(') && hook.dig('account', 'id') == 'oc-project' && hook['webhookUrl'] == fund.webhook_url
+    end.to_return(body: { data: { registration: { id: 'hook' } } }.to_json)
+    update_request = stub_request(:post, %r{/api/graphql/v2}).with do |req|
+      body = JSON.parse(req.body)
+      hook = body.dig('variables', 'webhook')
+      body['query'].include?('updateWebhook(') && hook['id'] == 'hook' && hook['webhookUrl'] == fund.webhook_url
+    end.to_return(body: { data: { registration: { id: 'hook' } } }.to_json)
+
+    fund.setup_webhook
+    assert_equal 'hook', fund.reload.oc_webhook_id
+    fund.setup_webhook
+    Rails.application.load_tasks unless Rake::Task.task_defined?('funds:update_webhook_urls')
+    task = Rake::Task['funds:update_webhook_urls']
+    task.reenable
+    task.invoke(fund.id)
+    assert_requested create_request, times: 1
+    assert_requested update_request, times: 1
+  end
+
+  test 'webhook updates stop on malformed JSON and resume at the reported fund' do
+    first, failed, last = %w[first failed last].map do |name|
+      create(:fund, opencollective_project_id: "project-#{name}", oc_webhook_id: "hook-#{name}")
+    end
+    updates = []
+    stub_request(:post, %r{/api/graphql/v2}).to_return do |req|
+      id = JSON.parse(req.body).dig('variables', 'webhook', 'id')
+      updates << id
+      body = id == failed.oc_webhook_id && updates.count(id) == 1 ? 'invalid JSON' : { data: { registration: { id: id } } }.to_json
+      { status: 200, body: body }
+    end
+    Rails.application.load_tasks unless Rake::Task.task_defined?('funds:update_webhook_urls')
+    task = Rake::Task['funds:update_webhook_urls']
+    task.reenable
+
+    error = assert_raises(RuntimeError) { task.invoke(first.id) }
+    assert_equal "Could not update webhook for fund #{failed.id}", error.message
+    assert_kind_of JSON::ParserError, error.cause
+    assert_equal [first.oc_webhook_id, failed.oc_webhook_id], updates
+
+    task.reenable
+    task.invoke(failed.id)
+    assert_equal [first.oc_webhook_id, failed.oc_webhook_id, failed.oc_webhook_id, last.oc_webhook_id], updates
+  end
+
   {
     'topic' => { primary_topic: 'testing', registry_name: nil },
     'registry' => { primary_topic: nil, registry_name: 'npm' }

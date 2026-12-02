@@ -75,7 +75,7 @@ Rails.application.routes.draw do
   get '/overview', to: 'pages#overview'
   get '/terms', to: 'pages#terms'
 
-  post '/webhooks', to: 'webhooks#receive'
+  post '/webhooks', to: 'webhooks#receive', as: :webhooks
 
   get '/404', to: 'errors#not_found'
   get '/422', to: 'errors#unprocessable'

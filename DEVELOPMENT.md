@@ -60,6 +60,8 @@ You can also view the status of the workers and their queues from the web interf
 
 A container-based deployment is highly recommended, we use [dokku.com](https://dokku.com/).
 
+Before switching traffic to the release that requires signed Open Collective callbacks, run `bin/rails funds:update_webhook_urls` from the new release with the production database and signing key. This updates each existing registration in place. If an update fails, rerun `bin/rails 'funds:update_webhook_urls[ID]'` with the fund ID from the error. Keep callback query strings out of proxy access logs because they contain the fund's credential.
+
 ## Configuration
 
 Required environment variables:
