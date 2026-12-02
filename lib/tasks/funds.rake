@@ -4,7 +4,14 @@ namespace :funds do
   end
 
   task sync_transactions: :environment do
-    Fund.with_project.find_each(&:sync_transactions)
+    failures = []
+    Fund.with_project.find_each do |fund|
+      fund.sync_transactions
+    rescue StandardError => error
+      Rails.logger.error("Ledger import failed for #{fund.slug}: #{error.class}: #{error.message}")
+      failures << "#{fund.slug}: #{error.message}"
+    end
+    raise Fund::TransactionImport::Error, failures.join("\n") if failures.any?
   end
 
   task run_allocations: :environment do

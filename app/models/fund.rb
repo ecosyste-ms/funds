@@ -533,40 +533,19 @@ class Fund < ApplicationRecord
   end
 
   def sync_transactions
-    with_lock do
-      seen = Set.new
-      expected = nil
-      loop do
-        offset = seen.size
-        response = fetch_transactions_from_graphql(offset: offset)
-        page = response.fetch('data').fetch('transactions')
-        expected ||= page.fetch('totalCount')
-        nodes = page.fetch('nodes')
-        unless page.fetch('offset') == offset && page.fetch('totalCount') == expected &&
-               offset + nodes.size <= expected && (expected.zero? || nodes.any?)
-          raise "Incomplete OC transaction import for #{slug} at offset #{offset} (expected #{expected} transactions)"
-        end
-
-        rows = nodes.map do |node|
-          uuid = node.fetch('uuid')
-          raise "Missing or repeated transaction UUID for #{slug} at offset #{offset}" unless uuid.present? && seen.add?(uuid)
-
-          transaction_attributes(node)
-        end
-        Transaction.upsert_all(rows, unique_by: :uuid) if rows.any?
-        break if seen.size == expected
-      end
-      raise ActiveRecord::RecordInvalid.new(self) unless update_stats
-    end
+    TransactionImport.new(self).run
   end
 
   def transaction_attributes(node)
+    unless node.dig('amount', 'value').is_a?(Numeric) && node.dig('netAmount', 'value').is_a?(Numeric)
+      raise TransactionImport::Error, "Missing OC transaction amount for #{slug} (#{node['uuid']})"
+    end
     {
       fund_id: id,
       legacy_id: node['legacyId'],
       uuid: node['uuid'],
-      amount: node['amount']['value'],
-      net_amount: node['netAmount']['value'],
+      amount: node.fetch('amount').fetch('value'),
+      net_amount: node.fetch('netAmount').fetch('value'),
       transaction_type: node['type'],
       transaction_kind: node['kind'],
       transaction_expense_type: node['expense'] ? node['expense']['type'] : nil,
@@ -580,8 +559,56 @@ class Fund < ApplicationRecord
     }
   end
 
-  def fetch_transactions_from_graphql(offset: 0)
+  def fetch_transactions_from_graphql(offset: 0, verify_only: false)
     graphql_url = "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}"
+
+    details = <<~GRAPHQL unless verify_only
+      legacyId
+      amount {
+        value
+        currency
+      }
+      description
+      netAmount {
+        value
+        currency
+      }
+      createdAt
+      type
+      kind
+      order {
+        id
+        legacyId
+        description
+        quantity
+        status
+        frequency
+        nextChargeDate
+        createdAt
+        updatedAt
+        hostFeePercent
+        platformTipEligible
+        tags
+        data
+        customData
+        memo
+        processedAt
+        needsConfirmation
+      }
+      expense {
+        type
+      }
+      toAccount {
+        slug
+        name
+        imageUrl
+      }
+      fromAccount {
+        slug
+        name
+        imageUrl
+      }
+    GRAPHQL
 
     query = <<~GRAPHQL
       query Transactions(
@@ -599,58 +626,17 @@ class Fund < ApplicationRecord
           limit
           totalCount
           nodes {
-            legacyId
             uuid
-            amount {
-              value
-              currency
-            }
-            description
-            netAmount {
-              value
-              currency
-            }            
-            createdAt
-            type
-            kind
-            order {
-              id
-              legacyId
-              description
-              quantity
-              status
-              frequency
-              nextChargeDate
-              createdAt
-              updatedAt
-              hostFeePercent
-              platformTipEligible
-              tags
-              data
-              customData
-              memo
-              processedAt
-              needsConfirmation
-            }
-            expense {
-              type
-            }
-            toAccount {
-              slug
-              name
-              imageUrl
-            }
-            fromAccount {
-              slug
-              name
-              imageUrl
-            }
+            updatedAt
+            #{details}
           }
         }
       }
     GRAPHQL
 
     conn = Faraday.new(url: graphql_url) do |faraday|
+      faraday.options.open_timeout = 5
+      faraday.options.timeout = 20
       faraday.response :follow_redirects
       faraday.adapter Faraday.default_adapter
     end
@@ -660,12 +646,14 @@ class Fund < ApplicationRecord
       req.body = { query: query, variables: { account: { slug: oc_project_slug }, limit: 1000, offset: offset } }.to_json
     end
 
-    raise "OC transaction request for #{slug} at offset #{offset} returned HTTP #{resp.status}" unless resp.success?
+    raise TransactionImport::Error, "OC transaction request for #{slug} at offset #{offset} returned HTTP #{resp.status}" unless resp.success?
     data = JSON.parse(resp.body)
     if data['errors'].present?
-      raise "OC transaction request for #{slug} at offset #{offset} failed: #{data['errors'].pluck('message').join(', ')}"
+      raise TransactionImport::Error, "OC transaction request for #{slug} at offset #{offset} failed: #{data['errors'].pluck('message').join(', ')}"
     end
     data
+  rescue Faraday::Error, JSON::ParserError => error
+    raise TransactionImport::Error, "OC transaction request for #{slug} at offset #{offset} failed (#{error.class})"
   end
 
   def get_all_oc_payment_methods

@@ -86,7 +86,7 @@
       </div>
     </div>
 
-  <% elsif params[:OrderId].present? %>
+  <% elsif @transaction %>
 
     <div class="row">
       <div class="col-12 col-lg-8">
@@ -132,6 +132,9 @@
         <p><a href="mailto:support@ecosyste.ms">Contact us</a></p>
       </div>
     </div>
+  <% elsif params[:OrderId].present? %>
+    <h2>Donation confirmation pending</h2>
+    <p>The fund’s ledger does not yet show this order. Refresh this page to check again.</p>
   <% end %>
 
 </div>
