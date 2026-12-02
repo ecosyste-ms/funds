@@ -314,6 +314,12 @@ class Project < ApplicationRecord
     "https://packages.ecosyste.ms/api/v1/packages/lookup?order=asc&repository_url=#{repository_url}&sort=created_at"
   end
 
+  def add_package(package)
+    return if packages.any? { |existing| existing['registry_url'] == package['registry_url'] }
+
+    self.packages += [package.except('repo_metadata')]
+  end
+
   def has_next_page?(response)
     response['Link'].to_s.match?(/;\s*rel\s*=\s*"?next(?:\s|[,;"]|$)/i)
   end
@@ -330,7 +336,7 @@ class Project < ApplicationRecord
       items.each do |item|
         id = item["id"]
         raise "Missing package id in item: #{item.inspect}" if id.blank?
-        packages[id] ||= item
+        packages[id] ||= item.except('repo_metadata')
       end
 
       break unless has_next_page?(response)

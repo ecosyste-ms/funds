@@ -288,11 +288,11 @@ class SyncProjectWorkerTest < ActiveSupport::TestCase
 
     # duplicate items in packages here to ensure dedupe is performed while fetching packages.
     stub_request(:get, packages_url_p1).to_return(
-      body: [packages[0], packages[1], packages[0]].to_json,
+      body: [packages[0].merge('repo_metadata' => repository), packages[1], packages[0]].to_json,
       headers: { 'Link' => "<#{packages_url_p1}>; rel=\"first\", <#{packages_url_p2}>; rel=\"next\"" }
     )
     stub_request(:get, packages_url_p2).to_return(
-      body: [packages[2], packages[1], packages[1]].to_json,
+      body: [packages[2].merge('repo_metadata' => repository), packages[1], packages[1]].to_json,
       headers: { 'Link' => "#{packages_url_p3};rel=next" }
     )
     stub_request(:get, packages_url_p3).to_return(body: [].to_json)
@@ -314,6 +314,7 @@ class SyncProjectWorkerTest < ActiveSupport::TestCase
   test 'sync completes and replaces stored packages only after successful packages lookup' do
     existing_packages = [
       { 'id' => 1, 'name' => 'funded-package-1', 'registry' => { 'name' => 'npmjs.org' },
+        'repo_metadata' => { 'tags' => ['v1'] },
       'metadata' => { 'funding' => { 'url' => 'https://opencollective.com/example' } } },
       { 'id' => 2, 'name' => 'funded-package-2', 'registry' => { 'name' => 'npmjs.org' },
       'metadata' => { 'funding' => { 'url' => 'https://opencollective.com/example' } } },
