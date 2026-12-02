@@ -393,7 +393,6 @@ class ProjectAllocation < ApplicationRecord
     variables = {
       account: { slug: fund.oc_project_slug },
       expense: {
-        reference: reference,
         description: "#{fund.name} Ecosystem Funds Sponsorship for #{project_names}",
         longDescription: description,
         currency: "USD",
@@ -402,6 +401,7 @@ class ProjectAllocation < ApplicationRecord
         payee: {
           slug: vendor.slug
         },
+        reference: reference,
         payoutMethod: { type: "ACCOUNT_BALANCE" },
         tags: [vendor.platform, "ecosystem-fund", "aggregated"],
         accountingCategory: { id: "3vjrkx5l-mnv904qj-jmq8bwa7-zdygoe3d" }
