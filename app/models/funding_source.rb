@@ -21,7 +21,7 @@ class FundingSource < ApplicationRecord
     @open_collective_github_sponsors_mapping ||= begin
       url = 'https://raw.githubusercontent.com/opencollective/opencollective-tools/refs/heads/main/github-sponsors/csv-import-mapping.json'
       response = Faraday.get(url)
-      JSON.parse(response.body)
+      JSON.parse(response.body).transform_keys(&:downcase)
     rescue
       {}
     end
@@ -36,14 +36,13 @@ class FundingSource < ApplicationRecord
   end
 
   def self.has_open_collective_alternative?(name)
-    FundingSource.open_collective_github_sponsors_mapping[name]
+    open_collective_github_sponsors_mapping[name.to_s.downcase]
   end
 
   def has_open_collective_alternative?
     return unless platform == 'github.com'
       
-    oc_alt = FundingSource.open_collective_github_sponsors_mapping[name]
-    oc_alt.present?
+    self.class.has_open_collective_alternative?(name).present?
   end
 
   def approved?

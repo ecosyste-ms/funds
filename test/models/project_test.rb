@@ -1,6 +1,27 @@
 require "test_helper"
 
 class ProjectTest < ActiveSupport::TestCase
+  test 'funding selection and GitHub sponsor mapping use the URL host and account path' do
+    FundingSource.stubs(:github_sponsors_logins).returns(['listed'])
+    FundingSource.instance_variable_set(:@open_collective_github_sponsors_mapping, nil)
+    stub_request(:get, %r{/github-sponsors/csv-import-mapping.json}).to_return(body: { 'Listed' => 'mapped' }.to_json)
+    custom = 'https://example.org/github.com/sponsors/listed'
+    sponsor = 'https://GitHub.com/sponsors/Listed/?ref=project'
+    project = create(:project, repository: { 'metadata' => { 'funding' => { 'custom' => [
+      custom, 'https://github.com/listed', 'https://github.com/sponsors/listed/extra', sponsor
+    ] } } }, readme: 'https://example.org/opencollective.com/other')
+
+    project.set_funding_links
+    assert_equal [custom, sponsor], project.reload.funding_links
+    assert_equal sponsor, project.stored_preferred_funding_link
+    assert_equal 'https://opencollective.com/mapped', project.preferred_funding_link
+
+    project.update!(funding_links: [custom])
+    assert_equal custom, project.preferred_funding_link
+  ensure
+    FundingSource.instance_variable_set(:@open_collective_github_sponsors_mapping, nil)
+  end
+
   test 'package funding links tolerate absent metadata and preserve supported funding formats' do
     project = build(:project, packages: [
       { 'metadata' => nil },
