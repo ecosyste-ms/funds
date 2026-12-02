@@ -244,48 +244,6 @@ class Invitation < ApplicationRecord
       metadata: { error_class: e.class.name })
   end
 
-  def edit_expense(amount)
-    query = <<~GRAPHQL
-      mutation($expense: ExpenseUpdateInput!) {
-        editExpense(expense: $expense) {
-          id
-          status
-        }
-      }
-    GRAPHQL
-
-    variables = {
-      expense: {
-        id: data['id'],
-        items: [
-          {
-            amountV2: {
-              valueInCents: amount,
-              currency: 'USD'
-            }
-          }
-        ]
-      }
-    }
-
-    payload = { query: query, variables: variables }.to_json
-
-    response = Faraday.post(
-      "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}",
-      payload,
-      { 'Content-Type' => 'application/json' }
-    )
-
-    response_body = JSON.parse(response.body)
-
-    if response_body['errors']
-      puts "Error: #{response_body['errors']}"
-    else
-      puts "Edited expense:"
-      puts JSON.pretty_generate(response_body['data']['editExpense'])
-    end
-  end
-
   def delete_expense
     query = <<~GRAPHQL
       mutation($expense: ExpenseReferenceInput!) {
@@ -309,16 +267,23 @@ class Invitation < ApplicationRecord
     )
 
     duration_ms = ((Time.current - start_time) * 1000).round
+    unless response.success?
+      return log_event('expense_deleted', status: 'error', message: OpenCollectiveApi.http_error(response),
+        metadata: { duration_ms: duration_ms })
+    end
     response_body = JSON.parse(response.body)
+    response_body = {} unless response_body.is_a?(Hash)
+    payload = response_body['data'].is_a?(Hash) ? response_body['data'] : {}
+    receipt = payload['deleteExpense'].is_a?(Hash) ? payload['deleteExpense'] : {}
 
-    if response_body['errors']
-      puts "Error: #{response_body['errors']}"
+    if response_body['errors'].present?
       log_event('expense_deleted', status: 'error',
-        message: response_body['errors'].map { |e| e['message'] }.join(', '),
+        message: Array(response_body['errors']).filter_map { |e| e['message'] if e.is_a?(Hash) }.join(', '),
         metadata: { duration_ms: duration_ms, errors: response_body['errors'] })
+    elsif data['id'].blank? || receipt['id'] != data['id']
+      log_event('expense_deleted', status: 'error', message: 'Deletion unconfirmed for this expense',
+        metadata: { duration_ms: duration_ms })
     else
-      puts "Deleted expense:"
-      puts JSON.pretty_generate(response_body['data']['deleteExpense'])
       update!(status: 'DELETED', deleted_at: Time.zone.now)
       log_event('expense_deleted', metadata: { duration_ms: duration_ms })
     end
@@ -376,53 +341,6 @@ class Invitation < ApplicationRecord
   rescue Faraday::Error, JSON::ParserError => e
     log_event('expense_approved', status: 'error', message: "Approval request failed (#{e.class.name})")
     false
-  end
-
-  def unapprove_expense
-    query = <<~GRAPHQL
-      mutation($expense: ExpenseReferenceInput!, $action: ExpenseProcessAction!) {
-        processExpense(expense: $expense, action: $action) {
-          id
-          status
-        }
-      }
-    GRAPHQL
-
-    variables = {
-      expense: {
-        id: data['id']
-      },
-      action: "UNAPPROVE"
-    }
-
-    payload = { query: query, variables: variables }.to_json
-    start_time = Time.current
-
-    response = Faraday.post(
-      "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}",
-      payload,
-      { 'Content-Type' => 'application/json' }
-    )
-
-    duration_ms = ((Time.current - start_time) * 1000).round
-    response_body = JSON.parse(response.body)
-
-    if response_body['errors']
-      puts "Error: #{response_body['errors']}"
-      log_event('expense_unapproved', status: 'error',
-        message: response_body['errors'].map { |e| e['message'] }.join(', '),
-        metadata: { duration_ms: duration_ms, errors: response_body['errors'] })
-    else
-      puts "Unapproved expense:"
-      puts JSON.pretty_generate(response_body['data']['processExpense'])
-      new_status = response_body['data']['processExpense']['status']
-      update!(status: new_status, data: data.merge('status' => new_status))
-      log_event('expense_unapproved', metadata: { duration_ms: duration_ms, new_status: new_status })
-    end
-  rescue Faraday::Error => e
-    log_event('expense_unapproved', status: 'error',
-      message: "Network error: #{e.message}",
-      metadata: { error_class: e.class.name })
   end
 
   def status

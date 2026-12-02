@@ -28,18 +28,46 @@ class InvitationTest < ActiveSupport::TestCase
     end
   end
 
-  test "approving and unapproving keeps the stored status and snapshot aligned" do
+  test "approving keeps the stored status and snapshot aligned" do
     invitation = create(:invitation, status: 'PENDING', data: { 'id' => 'expense-id', 'status' => 'PENDING', 'draftKey' => 'draft-key' })
-    { 'APPROVE' => ['approve_expense', 'APPROVED'], 'UNAPPROVE' => ['unapprove_expense', 'PENDING'] }.each do |action, (method, status)|
-      request = stub_request(:post, /graphql\/v2/).with { |req| JSON.parse(req.body).dig('variables', 'action') == action }
-        .to_return(body: { data: { processExpense: { id: 'expense-id', status: status } } }.to_json)
-      invitation.public_send(method)
-      assert_requested request
-      assert_equal status, invitation.reload.status
-      assert_equal status, invitation[:status]
-      assert_equal status, invitation.data['status']
-      assert_equal 'draft-key', invitation.data['draftKey']
+    request = stub_request(:post, /graphql\/v2/).with { |req| JSON.parse(req.body).dig('variables', 'action') == 'APPROVE' }
+      .to_return(body: { data: { processExpense: { id: 'expense-id', status: 'APPROVED' } } }.to_json)
+    invitation.approve_expense
+    assert_requested request
+    assert_equal 'APPROVED', invitation.reload.status
+    assert_equal 'APPROVED', invitation[:status]
+    assert_equal 'APPROVED', invitation.data['status']
+    assert_equal 'draft-key', invitation.data['draftKey']
+  end
+
+  [
+    ['an HTTP error with a JSON body', { status: 500, body: { error: 'Internal' }.to_json }],
+    ['a different expense id', { body: { data: { deleteExpense: { id: 'other-expense' } } }.to_json }],
+    ['no expense in the response', { body: { data: { deleteExpense: nil } }.to_json }],
+    ['a scalar receipt', { body: { data: { deleteExpense: false } }.to_json }],
+    ['a scalar data field', { body: { data: 'deleted' }.to_json }],
+    ['a null body', { body: 'null' }]
+  ].each do |name, response|
+    test "delete_expense keeps the invitation when the response has #{name}" do
+      invitation = create(:invitation, status: 'DRAFT', data: { 'id' => 'ex_1', 'status' => 'DRAFT' })
+      stub_request(:post, /graphql\/v2/).to_return(response)
+
+      invitation.delete_expense
+
+      assert_nil invitation.reload.deleted_at
+      assert_equal 'DRAFT', invitation.status
+      assert invitation.events.errors.for_type('expense_deleted').exists?
     end
+  end
+
+  test "delete_expense marks the invitation deleted once Open Collective confirms it" do
+    invitation = create(:invitation, status: 'DRAFT', data: { 'id' => 'ex_1', 'status' => 'DRAFT' })
+    stub_request(:post, /graphql\/v2/).to_return(body: { data: { deleteExpense: { id: 'ex_1' } } }.to_json)
+
+    invitation.delete_expense
+
+    assert invitation.reload.deleted_at
+    assert invitation.events.successes.for_type('expense_deleted').exists?
   end
 
   test "token is unique" do

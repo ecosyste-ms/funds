@@ -84,23 +84,25 @@ class ProxyCollective < ApplicationRecord
       req.headers['Content-Type'] = 'application/json'
     end
   
+    raise PayoutError, "Could not create vendor: #{OpenCollectiveApi.http_error(response)}" unless response.success?
+
     response_data = JSON.parse(response.body)
-  
-    if response_data['errors']
-      puts "GraphQL Errors: #{response_data['errors']}"
-      puts "Error creating vendor: #{response_data['errors'].map { |e| e['message'] }.join(', ')}"
-      return nil
-    else
-      vendor = response_data['data']['createVendor']
-      puts "Vendor created: #{vendor['name']} (#{vendor['slug']})"
-      return ProxyCollective.create(
-        uuid: vendor['id'],
-        legacy_id: vendor['legacyId'],
-        slug: vendor['slug'],
-        name: vendor['name'],
-        website: url
-      )
+    if response_data['errors'].present?
+      raise PayoutError, "Could not create vendor: #{response_data['errors'].pluck('message').join(', ')}"
     end
+    vendor = response_data.dig('data', 'createVendor')
+    unless vendor.is_a?(Hash) && vendor['id'].present? && vendor['slug'].present?
+      raise PayoutError, 'Open Collective did not return the created vendor'
+    end
+
+    puts "Vendor created: #{vendor['name']} (#{vendor['slug']})"
+    ProxyCollective.create!(
+      uuid: vendor['id'],
+      legacy_id: vendor['legacyId'],
+      slug: vendor['slug'],
+      name: vendor['name'],
+      website: url
+    )
   end
 
   def platform
@@ -165,38 +167,5 @@ class ProxyCollective < ApplicationRecord
       raise PayoutError, 'Open Collective did not return a payout method ID'
     end
     update!(payout_method: response_body.fetch('data'))
-  end
-
-  def destroy_vendor
-    query = <<~GRAPHQL
-      mutation DeleteAccount($account: AccountReferenceInput!) {
-        deleteAccount(account: $account) {
-          id
-          slug
-        }
-      }
-    GRAPHQL
-  
-    variables = {
-      account: { id: uuid }
-    }
-  
-    payload = { query: query, variables: variables }.to_json
-  
-    response = Faraday.post(
-      "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}",
-      payload,
-      { 'Content-Type' => 'application/json' }
-    )
-  
-    response_body = JSON.parse(response.body)
-  
-    if response_body['errors']
-      puts "Error deleting vendor: #{response_body['errors']}"
-      return nil
-    else
-      puts "Vendor deleted successfully: #{response_body['data']['deleteAccount']}"
-      destroy # Delete the local record from the database
-    end
   end
 end
