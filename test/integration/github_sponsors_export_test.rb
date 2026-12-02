@@ -204,6 +204,58 @@ class GithubSponsorsExportTest < ActionDispatch::IntegrationTest
     assert_response :not_found
   end
 
+  test 'a failed CSV email is retried daily until it is sent once' do
+    stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createExpense') }.to_return do |req|
+      args = JSON.parse(req.body).fetch('variables')
+      pa = @projects.find { |p| p.fund.oc_project_slug == args.dig('account', 'slug') }
+      { body: { data: { createExpense: { id: pa.id.to_s, legacyId: pa.id, status: 'PENDING',
+        amount: args.dig('expense', 'items', 0, 'amount'), currency: 'USD',
+        account: args.fetch('account'), payee: { slug: @vendor.slug } } } }.to_json }
+    end
+    Rails.application.load_tasks unless Rake::Task.task_defined?('funds:email_sponsors_csv')
+    retry_task = Rake::Task['funds:email_sponsors_csv']
+    old = GithubSponsorsExport.create!(payout_date: Date.new(2026, 10, 15), plan: { 'allocation_ids' => [], 'groups' => [] }, csv_data: 'old')
+
+    ActionMailer::MessageDelivery.any_instance.stubs(:deliver_now).raises(Net::SMTPServerBusy, 'busy')
+    error = assert_raises(GithubSponsorsExport::ReconciliationError) { @task.execute }
+    assert_match(/CSV email failed for #{Date.current.iso8601}: Net::SMTPServerBusy/, error.message)
+    export = GithubSponsorsExport.find_by!(payout_date: Date.current)
+    assert export.csv_data
+    assert export.email_pending?
+    assert_raises(GithubSponsorsExport::ReconciliationError) { retry_task.execute }
+    assert_nil export.reload.email_attempted_at
+    ActionMailer::MessageDelivery.any_instance.unstub(:deliver_now)
+    published_at = export.manifest.fetch(:published_at)
+
+    travel(1.day) { assert_emails(1) { retry_task.execute } }
+    export.reload
+    assert_not export.email_pending?
+    assert export.emailed_at
+    assert_nil export.email_attempted_at
+    assert_equal published_at, export.manifest.fetch(:published_at)
+    assert_nil old.reload.emailed_at
+    assert_no_emails do
+      retry_task.execute
+      @task.execute
+    end
+  end
+
+  test 'an interrupted CSV email is held until someone confirms it' do
+    Rails.application.load_tasks unless Rake::Task.task_defined?('funds:email_sponsors_csv')
+    retry_task = Rake::Task['funds:email_sponsors_csv']
+    attempted = Time.zone.local(2026, 12, 15, 12)
+    export = GithubSponsorsExport.create!(payout_date: Date.new(2026, 12, 15), plan: { 'allocation_ids' => [], 'groups' => [] },
+      csv_data: 'csv', email_pending: true, email_attempted_at: attempted)
+
+    error = nil
+    assert_no_emails { error = assert_raises(GithubSponsorsExport::ReconciliationError) { retry_task.execute } }
+
+    assert_includes error.message, "2026-12-15: confirm whether the email sent at #{attempted.iso8601} arrived"
+    assert export.reload.email_pending?
+    export.update!(email_attempted_at: nil)
+    assert_emails(1) { retry_task.execute }
+  end
+
   test 'an unexpected error is recorded against its allocation and the rest of the payout still runs' do
     stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createExpense') }.to_return do |req|
       args = JSON.parse(req.body).fetch('variables')

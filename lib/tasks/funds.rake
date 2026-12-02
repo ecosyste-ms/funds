@@ -59,9 +59,21 @@ namespace :funds do
   end
 
   task payout: :environment do
-    GithubSponsorsExport.run! do |export|
-      AllocationMailer.github_sponsors_csv("benjam@opencollective.com", export).deliver_now
+    payout_error = nil
+    begin
+      GithubSponsorsExport.run!
+    rescue StandardError => error
+      payout_error = error
     end
+    email_failures = GithubSponsorsExport.email_pending_csvs
+    raise payout_error if payout_error
+    raise GithubSponsorsExport::ReconciliationError, "GitHub Sponsors CSV email failed for #{email_failures.join(', ')}" if email_failures.any?
+  end
+
+  desc 'Email any published GitHub Sponsors CSV that has not been sent yet'
+  task email_sponsors_csv: :environment do
+    email_failures = GithubSponsorsExport.email_pending_csvs
+    raise GithubSponsorsExport::ReconciliationError, "GitHub Sponsors CSV email failed for #{email_failures.join(', ')}" if email_failures.any?
   end
 
   task complete_allocations: :environment do
