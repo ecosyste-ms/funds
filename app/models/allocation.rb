@@ -298,6 +298,15 @@ class Allocation < ApplicationRecord
 
   class PayoutIncomplete < StandardError; end
 
+  # When funds:complete_allocations runs (app.json, UTC) and deletes unsubmitted expense drafts.
+  CLOSE_DAY = 28
+  CLOSE_HOUR = 12
+
+  def self.next_close_after(time)
+    close = time.in_time_zone.beginning_of_month.change(day: CLOSE_DAY, hour: CLOSE_HOUR)
+    close > time ? close : close.next_month
+  end
+
   def payout(export: nil)
     failures = []
     records = project_allocations.preload(:project, :funding_source).to_a

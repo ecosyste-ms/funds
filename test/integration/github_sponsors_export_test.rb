@@ -224,7 +224,8 @@ class GithubSponsorsExportTest < ActionDispatch::IntegrationTest
     ENV['OPENCOLLECTIVE_TOKEN'] = 'secret-token'
 
     error = nil
-    assert_emails(1) { error = assert_raises(Allocation::PayoutIncomplete) { @task.execute } }
+    assert_emails(2) { error = assert_raises(Allocation::PayoutIncomplete) { @task.execute } }
+    assert_equal ['maintainer@example.com'], ActionMailer::Base.deliveries.find { |mail| mail.subject.start_with?('Payment details') }.to
 
     assert_includes error.message, "project allocations #{broken.id} raised NoMethodError"
     event = broken.events.errors.for_type('payout_failed').sole

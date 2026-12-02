@@ -76,8 +76,14 @@ class Invitation < ApplicationRecord
     project_allocation.fund
   end
 
+  # Before payout the maintainer has until the allocation's decline deadline to respond. Once an
+  # expense draft exists it is open until the first month-end close after the draft was created.
   def decline_deadline
-    project_allocation.decline_deadline
+    invite_deadline = project_allocation.decline_deadline
+    return invite_deadline if member_invitation_id.blank?
+
+    drafted_at = events.for_type('expense_created').order(:id).last&.created_at
+    Allocation.next_close_after(drafted_at || invite_deadline)
   end
 
   def expired?
@@ -127,25 +133,51 @@ class Invitation < ApplicationRecord
     log_event('invitation_email_sent', metadata: { email: email })
   end
 
+  def self.send_pending_expense_emails
+    not_deleted.where.not(member_invitation_id: [nil, '']).where.not(email: [nil, '']).find_each do |invitation|
+      invitation.send_expense_invite_email
+    rescue StandardError => error
+      Rails.logger.error "Invitation #{invitation.id} expense email raised: #{error.class} #{error.message.to_s.truncate(200)}"
+    end
+  end
+
+  # Only drafts created by an email-invite payout, and still the allocation's current expense,
+  # are sent; vendor and collective expenses reach their payee another way.
+  def expense_email_due?
+    email.present? && draft_key.present? && status == 'DRAFT' && !expired? &&
+      !project_allocation.funding_rejected? &&
+      project_allocation.allocation_invitation == self &&
+      ProjectAllocationEvent.successes.where(invitation_id: id, event_type: 'payout_attempt').where("metadata->>'kind' = 'invite'").exists?
+  end
+
   def send_expense_invite_email
-    return if email.blank?
-    return if project_allocation.is_non_osc_collective?
-    return if draft_key.blank?
-    MaintainerMailer.expense_email(
-      self,
-      email,
-      project_allocation.project.to_s,
-      project_allocation.funder_names,
-      "$#{project_allocation.amount_cents / 100.0}",
-      token,
-      decline_deadline.strftime("%B %d, %Y"),
-      fund
-    ).deliver_now
-    log_event('expense_email_sent', metadata: { email: email })
+    return unless expense_email_due?
+
+    with_lock do
+      next unless expense_email_due?
+      next if events.successes.for_type('expense_email_sent').exists?
+
+      begin
+        MaintainerMailer.expense_email(
+          self,
+          email,
+          project_allocation.project.to_s,
+          project_allocation.funder_names,
+          "$#{project_allocation.amount_cents / 100.0}",
+          token,
+          decline_deadline.strftime("%B %d, %Y"),
+          fund
+        ).deliver_now
+      rescue StandardError => error
+        next log_event('expense_email_failed', status: 'error', message: "#{error.class}: #{error.message.to_s.truncate(200)}",
+          metadata: { email: email, error_class: error.class.name })
+      end
+      log_event('expense_email_sent', metadata: { email: email, deadline: decline_deadline.to_date.iso8601 })
+    end
   end
 
   def draft_key
-    data['draftKey']
+    data&.dig('draftKey')
   end
 
   def html_url

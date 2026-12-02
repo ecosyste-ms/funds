@@ -4,7 +4,9 @@ require 'rake'
 class OpenExpenseSyncTest < ActiveSupport::TestCase
   setup do
     Rails.application.load_tasks unless Rake::Task.task_defined?('funds:sync_open_expenses')
-    @pa = create(:project_allocation, created_at: 1.month.ago)
+    # Drafts below have no expense_created event, so their deadline is the close after this
+    # allocation's decline deadline (2026-10-28 12:00), which is always in the past.
+    @pa = create(:project_allocation, created_at: Time.zone.local(2026, 10, 1, 12))
   end
 
   def expense(legacy_id, status)

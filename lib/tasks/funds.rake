@@ -48,6 +48,11 @@ namespace :funds do
     Invitation.sync_open_expenses
   end
 
+  desc 'Email maintainers the link to any open expense draft they have not been sent'
+  task send_expense_emails: :environment do
+    Invitation.send_pending_expense_emails
+  end
+
   desc 'Resolve pending payout attempts against Open Collective by their reference'
   task reconcile_payouts: :environment do
     PayoutReconciliation.run
