@@ -132,20 +132,10 @@ class ProjectAllocation < ApplicationRecord
       end
     elsif approved_funding_source? && minimum_funding_source_amount_met?
       puts "  Sending to approved funding source: #{funding_source.url}"
-      proxy_collective = find_or_create_proxy_collective(funding_source.url)
-      proxy_collective.set_payout_method
-      if proxy_collective
-        puts "  Adding funds to proxy collective: #{proxy_collective.slug}"
-        expense = send_expense_to_vendor(proxy_collective, amount_cents)
-        if expense
-          expense.approve_expense
-          update!(paid_at: Time.now)
-          log_event('payout_completed', message: "Sent via proxy collective: #{proxy_collective.slug}")
-        else
-          log_event('payout_failed', status: 'error', message: "Failed to create expense for proxy collective: #{proxy_collective.slug}")
-        end
-      else
-        log_event('payout_failed', status: 'error', message: "Failed to create proxy collective for: #{funding_source.url}")
+      expense = approved_proxy_expense([self], amount_cents) { |vendor| send_expense_to_vendor(vendor, amount_cents) }
+      if expense
+        update!(paid_at: Time.current)
+        log_event('payout_completed', invitation_record: expense, message: "Sent via proxy expense #{expense.member_invitation_id}")
       end
     elsif approved_funding_source? && !minimum_funding_source_amount_met?
       # Amount below funding source minimum - fall back to email invite
@@ -265,22 +255,59 @@ class ProjectAllocation < ApplicationRecord
   def send_aggregated_proxy_payout(allocations, total_cents)
     return if funding_rejected?
 
-    proxy_collective = find_or_create_proxy_collective(funding_source.url)
-    return nil unless proxy_collective
-
-    proxy_collective.set_payout_method
-
-    project_names = allocations.map { |pa| pa.project.name }.join(', ')
-    description = "Aggregated ecosystem allocation for #{project_names} on #{proxy_collective.website} from #{fund.name}"
-
-    puts "  Adding aggregated funds to proxy collective: #{proxy_collective.slug}"
-    expense = send_aggregated_expense_to_vendor(proxy_collective, total_cents, description, allocations)
-    if expense
-      expense.approve_expense
-      expense
-    else
-      nil
+    approved_proxy_expense(allocations, total_cents) do |vendor|
+      project_names = allocations.map { |pa| pa.project.name }.join(', ')
+      description = "Aggregated ecosystem allocation for #{project_names} on #{vendor.website} from #{fund.name}"
+      send_aggregated_expense_to_vendor(vendor, total_cents, description, allocations)
     end
+  end
+
+  def approved_proxy_expense(allocations, total_cents)
+    ids = allocations.map(&:id).sort
+    existing = nil
+    vendor = nil
+    expense = allocation.with_lock do
+      vendor = find_or_create_proxy_collective(funding_source.url)
+      raise ProxyCollective::PayoutError, 'Could not create payout vendor' unless vendor
+      existing = existing_proxy_expense(ids)
+      next existing if existing
+
+      raise ProxyCollective::PayoutError, 'Missing vendor payout method' unless vendor.set_payout_method
+      yield vendor
+    end
+    raise ProxyCollective::PayoutError, 'Could not create vendor expense' unless expense
+    if existing
+      synced = expense.sync do |receipt|
+        receipt['amount'] == total_cents && receipt['currency'] == 'USD' &&
+          receipt.dig('payee', 'slug') == vendor.slug && receipt.dig('account', 'slug') == fund.oc_project_slug
+      end
+      raise ProxyCollective::PayoutError, "Could not verify vendor expense #{expense.member_invitation_id}" unless synced&.success?
+    end
+    return expense if %w[APPROVED PAID].include?(expense.status)
+    return expense if %w[DRAFT PENDING].include?(expense.status) && expense.approve_expense
+
+    raise ProxyCollective::PayoutError, "Approval unconfirmed for expense #{expense.member_invitation_id} (#{expense.status})"
+  rescue ProxyCollective::PayoutError, Faraday::Error, JSON::ParserError => e
+    message = e.is_a?(ProxyCollective::PayoutError) ? e.message : "Vendor payout request failed (#{e.class.name})"
+    allocations.each { |pa| pa.log_event('payout_failed', status: 'error', message: message, invitation_record: expense) }
+    nil
+  end
+
+  def existing_proxy_expense(ids)
+    matches = Invitation.joins(:project_allocation).where(project_allocations: { allocation_id: allocation_id })
+      .where.not(member_invitation_id: [nil, '']).where(<<~SQL, ids: ids, text_ids: ids.map(&:to_s)).limit(2).to_a
+        invitations.project_allocation_id IN (:ids) OR EXISTS (
+          SELECT 1 FROM json_array_elements_text(invitations.data->'aggregated_allocation_ids') AS member(id)
+          WHERE member.id IN (:text_ids)
+        )
+      SQL
+    return if matches.empty?
+
+    expense = matches.first
+    members = expense.data&.dig('aggregated_allocation_ids') || [expense.project_allocation_id]
+    return expense if matches.one? && members.sort == ids && expense.deleted_at.nil?
+
+    raise ProxyCollective::PayoutError, "Check overlapping Open Collective expenses #{matches.map(&:member_invitation_id).join(', ')}"
   end
 
   def send_aggregated_expense_to_vendor(vendor, amount_cents, description, allocations)

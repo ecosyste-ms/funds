@@ -145,6 +145,7 @@ class Invitation < ApplicationRecord
           draft
           lockedFields
           payee {
+            slug
             ... on Individual {
               id
               name
@@ -177,24 +178,31 @@ class Invitation < ApplicationRecord
     )
 
     duration_ms = ((Time.current - start_time) * 1000).round
+    unless response.success?
+      return log_event('expense_sync_failed', status: 'error', message: "HTTP #{response.status}")
+    end
     response_body = JSON.parse(response.body)
 
-    if response_body['errors']
-      puts "Error: #{response_body['errors']}"
-      log_event('expense_sync_failed', status: 'error',
-        message: response_body['errors'].map { |e| e['message'] }.join(', '),
+    if response_body['errors'].present?
+      return log_event('expense_sync_failed', status: 'error',
+        message: response_body['errors'].pluck('message').join(', '),
         metadata: { duration_ms: duration_ms, errors: response_body['errors'] })
-    else
-      puts "Expense details:"
-      puts JSON.pretty_generate(response_body['data']['expense'])
-      old_status = read_attribute(:status)
-      new_status = response_body['data']['expense']['status']
-      update!(data: (data || {}).merge(response_body['data']['expense']), status: new_status)
-      log_event('expense_synced', metadata: { duration_ms: duration_ms, old_status: old_status, new_status: new_status })
     end
-  rescue Faraday::Error => e
+
+    receipt = response_body.dig('data', 'expense')
+    unless receipt && receipt['legacyId'].to_s == member_invitation_id.to_s && receipt['id'].present? && receipt['status'].present?
+      return log_event('expense_sync_failed', status: 'error', message: 'Missing or mismatched expense receipt')
+    end
+    if block_given? && !yield(receipt)
+      return log_event('expense_sync_failed', status: 'error', message: 'Expense details differ from the requested payout')
+    end
+
+    old_status = read_attribute(:status)
+    update!(data: (data || {}).merge(receipt), status: receipt.fetch('status'))
+    log_event('expense_synced', metadata: { duration_ms: duration_ms, old_status: old_status, new_status: status })
+  rescue Faraday::Error, JSON::ParserError => e
     log_event('expense_sync_failed', status: 'error',
-      message: "Network error: #{e.message}",
+      message: "Expense sync failed (#{e.class.name})",
       metadata: { error_class: e.class.name })
   end
 
@@ -309,24 +317,27 @@ class Invitation < ApplicationRecord
     )
 
     duration_ms = ((Time.current - start_time) * 1000).round
-    response_body = JSON.parse(response.body)
-
-    if response_body['errors']
-      puts "Error: #{response_body['errors']}"
-      log_event('expense_approved', status: 'error',
-        message: response_body['errors'].map { |e| e['message'] }.join(', '),
-        metadata: { duration_ms: duration_ms, errors: response_body['errors'] })
-    else
-      puts "Approved expense:"
-      puts JSON.pretty_generate(response_body['data']['processExpense'])
-      new_status = response_body['data']['processExpense']['status']
-      update!(status: new_status, data: data.merge('status' => new_status))
-      log_event('expense_approved', metadata: { duration_ms: duration_ms, new_status: new_status })
+    unless response.success?
+      log_event('expense_approved', status: 'error', message: "HTTP #{response.status}")
+      return false
     end
-  rescue Faraday::Error => e
-    log_event('expense_approved', status: 'error',
-      message: "Network error: #{e.message}",
-      metadata: { error_class: e.class.name })
+
+    response_body = JSON.parse(response.body)
+    confirmation = response_body.dig('data', 'processExpense') || {}
+    new_status = confirmation['status']
+    errors = response_body['errors']
+    if errors.present? || !%w[APPROVED PAID].include?(new_status) || (confirmation['id'] && confirmation['id'] != data['id'])
+      message = errors&.pluck('message')&.join(', ').presence || "Unconfirmed approval (status #{new_status.inspect})"
+      log_event('expense_approved', status: 'error', message: message, metadata: { duration_ms: duration_ms })
+      return false
+    end
+
+    update!(status: new_status, data: data.merge('status' => new_status))
+    log_event('expense_approved', metadata: { duration_ms: duration_ms, new_status: new_status })
+    true
+  rescue Faraday::Error, JSON::ParserError => e
+    log_event('expense_approved', status: 'error', message: "Approval request failed (#{e.class.name})")
+    false
   end
 
   def unapprove_expense
