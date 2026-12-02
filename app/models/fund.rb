@@ -533,40 +533,82 @@ class Fund < ApplicationRecord
   end
 
   def sync_transactions
-    first_page = fetch_transactions_from_graphql # TODO handle errors
-    total_count = first_page['data']['transactions']['totalCount']
-    puts "Total count: #{total_count}"
-    offset = 0
-    while offset < total_count
-      puts "Loading transactions #{offset}"
-      page = fetch_transactions_from_graphql(offset: offset)
-      transactions = page['data']['transactions']['nodes'].map do |node|
-        {
-          fund_id: id,
-          legacy_id: node['legacyId'],
-          uuid: node['uuid'],
-          amount: node['amount']['value'],
-          net_amount: node['netAmount']['value'],
-          transaction_type: node['type'],
-          transaction_kind: node['kind'],
-          transaction_expense_type: node['expense'] ? node['expense']['type'] : nil,
-          currency: node['amount']['currency'],
-          account: node['type'] == 'DEBIT' ? node['toAccount']['slug'] : node['fromAccount']['slug'],
-          account_name: node['type'] == 'DEBIT' ? node['toAccount']['name'] : node['fromAccount']['name'],
-          account_image_url: node['type'] == 'DEBIT' ? node['toAccount']['imageUrl'] : node['fromAccount']['imageUrl'],
-          order: node['order'],
-          created_at: node['createdAt'],
-          description: node['description']
-        }
-      end
-      Transaction.upsert_all(transactions, unique_by: :uuid)
-      offset += 1000
-    end
-    update_stats
+    TransactionImport.new(self).run
   end
 
-  def fetch_transactions_from_graphql(offset: 0)
+  def transaction_attributes(node)
+    unless node.dig('amount', 'value').is_a?(Numeric) && node.dig('netAmount', 'value').is_a?(Numeric)
+      raise TransactionImport::Error, "Missing OC transaction amount for #{slug} (#{node['uuid']})"
+    end
+    {
+      fund_id: id,
+      legacy_id: node['legacyId'],
+      uuid: node['uuid'],
+      amount: node.fetch('amount').fetch('value'),
+      net_amount: node.fetch('netAmount').fetch('value'),
+      transaction_type: node['type'],
+      transaction_kind: node['kind'],
+      transaction_expense_type: node['expense'] ? node['expense']['type'] : nil,
+      currency: node['amount']['currency'],
+      account: node['type'] == 'DEBIT' ? node['toAccount']['slug'] : node['fromAccount']['slug'],
+      account_name: node['type'] == 'DEBIT' ? node['toAccount']['name'] : node['fromAccount']['name'],
+      account_image_url: node['type'] == 'DEBIT' ? node['toAccount']['imageUrl'] : node['fromAccount']['imageUrl'],
+      order: node['order'],
+      created_at: node['createdAt'],
+      description: node['description']
+    }
+  end
+
+  def fetch_transactions_from_graphql(offset: 0, verify_only: false)
     graphql_url = "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}"
+
+    details = <<~GRAPHQL unless verify_only
+      legacyId
+      amount {
+        value
+        currency
+      }
+      description
+      netAmount {
+        value
+        currency
+      }
+      createdAt
+      type
+      kind
+      order {
+        id
+        legacyId
+        description
+        quantity
+        status
+        frequency
+        nextChargeDate
+        createdAt
+        updatedAt
+        hostFeePercent
+        platformTipEligible
+        tags
+        data
+        customData
+        memo
+        processedAt
+        needsConfirmation
+      }
+      expense {
+        type
+      }
+      toAccount {
+        slug
+        name
+        imageUrl
+      }
+      fromAccount {
+        slug
+        name
+        imageUrl
+      }
+    GRAPHQL
 
     query = <<~GRAPHQL
       query Transactions(
@@ -576,6 +618,7 @@ class Fund < ApplicationRecord
       ) {
         transactions(
           account: $account
+          orderBy: { field: CREATED_AT, direction: ASC }
           limit: $limit
           offset: $offset
         ) {
@@ -583,58 +626,17 @@ class Fund < ApplicationRecord
           limit
           totalCount
           nodes {
-            legacyId
             uuid
-            amount {
-              value
-              currency
-            }
-            description
-            netAmount {
-              value
-              currency
-            }            
-            createdAt
-            type
-            kind
-            order {
-              id
-              legacyId
-              description
-              quantity
-              status
-              frequency
-              nextChargeDate
-              createdAt
-              updatedAt
-              hostFeePercent
-              platformTipEligible
-              tags
-              data
-              customData
-              memo
-              processedAt
-              needsConfirmation
-            }
-            expense {
-              type
-            }
-            toAccount {
-              slug
-              name
-              imageUrl
-            }
-            fromAccount {
-              slug
-              name
-              imageUrl
-            }
+            updatedAt
+            #{details}
           }
         }
       }
     GRAPHQL
 
     conn = Faraday.new(url: graphql_url) do |faraday|
+      faraday.options.open_timeout = 5
+      faraday.options.timeout = 20
       faraday.response :follow_redirects
       faraday.adapter Faraday.default_adapter
     end
@@ -644,7 +646,14 @@ class Fund < ApplicationRecord
       req.body = { query: query, variables: { account: { slug: oc_project_slug }, limit: 1000, offset: offset } }.to_json
     end
 
-    JSON.parse(resp.body)
+    raise TransactionImport::Error, "OC transaction request for #{slug} at offset #{offset} returned HTTP #{resp.status}" unless resp.success?
+    data = JSON.parse(resp.body)
+    if data['errors'].present?
+      raise TransactionImport::Error, "OC transaction request for #{slug} at offset #{offset} failed: #{data['errors'].pluck('message').join(', ')}"
+    end
+    data
+  rescue Faraday::Error, JSON::ParserError => error
+    raise TransactionImport::Error, "OC transaction request for #{slug} at offset #{offset} failed (#{error.class})"
   end
 
   def get_all_oc_payment_methods

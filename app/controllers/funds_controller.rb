@@ -50,15 +50,15 @@ class FundsController < ApplicationController
     @allocation = @fund.allocations.order('created_at DESC').first
 
     if params[:OrderId].present?
-      id = params[:OrderId]
-
-      @transaction = Transaction.donations.where("transactions.order->>'legacyId' = ?", id.to_s).first
-      if @transaction.nil?
+      donations = @fund.transactions.donations.legacy_id(params[:OrderId])
+      @transaction = donations.first
+      unless @transaction
         @fund.sync_transactions
-        @transaction = Transaction.donations.where("transactions.order->>'legacyId' = ?", id.to_s).first
-        raise ActiveRecord::RecordNotFound unless @transaction
+        @transaction = donations.reload.first
       end
     end
+  rescue Fund::TransactionImport::Error => error
+    Rails.logger.warn("Donation confirmation pending for #{@fund.slug}: #{error.message}")
   end
 
   def transactions
