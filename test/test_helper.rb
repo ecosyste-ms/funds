@@ -8,6 +8,9 @@ require 'mocha/minitest'
 
 require 'sidekiq_unique_jobs/testing'
 Sidekiq.testing!(:fake)
+Sidekiq::Testing.server_middleware do |chain|
+  chain.add SidekiqUniqueJobs::Middleware::Server
+end
 
 class ActiveSupport::TestCase
   include FactoryBot::Syntax::Methods

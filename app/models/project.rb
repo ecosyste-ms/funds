@@ -46,7 +46,10 @@ class Project < ApplicationRecord
   end
 
   def self.sync_projects_with_allocations
-    ProjectAllocation.includes(:project).all.each{|pa| puts pa.project.url; pa.project.sync_async }
+    Project.where(id: ProjectAllocation.select(:project_id)).select(:id, :url).find_each do |project|
+      puts project.url
+      project.sync_async
+    end
   end
 
   def self.sync_least_recently_synced

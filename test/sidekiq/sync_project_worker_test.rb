@@ -60,6 +60,23 @@ class SyncProjectWorkerTest < ActiveSupport::TestCase
     SyncProjectWorker.clear
   end
 
+  test 'an allocated project can be queued again once its pending sync finishes' do
+    project = create(:project)
+    create(:project_allocation, project: project)
+    stub_request(:get, project.url).to_return(status: 404)
+
+    project.sync_async
+    Project.sync_projects_with_allocations
+    assert_equal [[project.id]], SyncProjectWorker.jobs.map { |job| job['args'] }
+    SyncProjectWorker.drain
+    assert_requested :get, project.url, times: 1
+
+    project.sync_async
+    assert_equal [[project.id]], SyncProjectWorker.jobs.map { |job| job['args'] }
+  ensure
+    SyncProjectWorker.clear
+  end
+
   test 'a failed canonical refresh preserves alias metadata and its last successful sync' do
     canonical = create(:project)
     project = create(:project, canonical_project: canonical, funding_links: ['https://patreon.com/stored'])
