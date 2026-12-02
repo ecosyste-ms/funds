@@ -32,6 +32,7 @@ class ProjectAllocationEvent < ApplicationRecord
     proxy_expense_attempt
     payout_attempt
     payout_reconciled
+    allocation_closed_unpaid
     payout_expense_invite
     payout_completed
     payout_failed

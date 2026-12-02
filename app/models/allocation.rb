@@ -33,9 +33,27 @@ class Allocation < ApplicationRecord
     completed_at.present?
   end
 
+  # Unpaid allocations roll into next month's balance; record each one so the roll-over is visible later.
+  CLOSED_EXPENSE_STATUSES = %w[REJECTED CANCELED INVITE_DECLINED SPAM DELETED].freeze
+
   def complete!
-    update!(completed_at: Time.now)
+    unpaid = transaction do
+      closed = project_allocations.joins(:project).where(projects: { funding_rejected: [false, nil] }).order(:id)
+        .filter_map do |pa|
+          status = pa.payment_status
+          [pa, status] if status.nil? || CLOSED_EXPENSE_STATUSES.include?(status)
+        end
+      closed.each do |pa, status|
+        failure = pa.events.errors.where(event_type: %w[payout_failed payout_skipped]).order(:id).last
+        pa.log_event('allocation_closed_unpaid', status: 'error', message: failure&.message,
+          metadata: { amount_cents: pa.amount_cents, payment_status: status, last_failure_event_id: failure&.id })
+      end
+      closed = closed.map(&:first)
+      update!(completed_at: Time.now)
+      closed
+    end
     fund.update_stats
+    unpaid
   end
 
   def complete_payout_total_cents

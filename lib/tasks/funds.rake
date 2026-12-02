@@ -46,11 +46,21 @@ namespace :funds do
   task complete_allocations: :environment do
     GithubSponsorsExport.with_payout_lock do
       pending = GithubSponsorsExport.where(csv_data: nil).order(:payout_date).to_a
-      held = pending.flat_map { |export| export.plan.fetch('groups').pluck('allocation_id') }.uniq
+      attempts = ProjectAllocationEvent.where(event_type: ProjectAllocationEvent::ATTEMPT_EVENTS, status: 'pending')
+        .where(allocation_id: Allocation.not_completed.select(:id)).order(:id).to_a
+      export_held = pending.flat_map { |export| export.plan.fetch('groups').pluck('allocation_id') }
+      held = (export_held + attempts.map(&:allocation_id)).uniq
       Invitation.joins(:project_allocation).where.not(project_allocations: { allocation_id: held }).delete_expired
-      Allocation.not_completed.where.not(id: held).each(&:complete!)
-      if held.any?
-        raise GithubSponsorsExport::ReconciliationError, "Month-end close held allocations for unpublished payouts: #{pending.map(&:payout_date).join(', ')}"
+      Allocation.not_completed.where.not(id: held).each do |allocation|
+        allocation.complete!.each do |pa|
+          puts "Allocation #{allocation.id} closed with project allocation #{pa.id} unpaid (#{pa.amount_cents} cents)"
+        end
+      end
+      reasons = []
+      reasons << "unpublished payouts: #{pending.map(&:payout_date).join(', ')}" if export_held.any?
+      reasons << "pending payout attempts: #{attempts.map(&:payout_reference).join(', ')}" if attempts.any?
+      if reasons.any?
+        raise GithubSponsorsExport::ReconciliationError, "Month-end close held allocations for #{reasons.join('; ')}"
       end
     end
   end
