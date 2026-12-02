@@ -533,36 +533,51 @@ class Fund < ApplicationRecord
   end
 
   def sync_transactions
-    first_page = fetch_transactions_from_graphql # TODO handle errors
-    total_count = first_page['data']['transactions']['totalCount']
-    puts "Total count: #{total_count}"
-    offset = 0
-    while offset < total_count
-      puts "Loading transactions #{offset}"
-      page = fetch_transactions_from_graphql(offset: offset)
-      transactions = page['data']['transactions']['nodes'].map do |node|
-        {
-          fund_id: id,
-          legacy_id: node['legacyId'],
-          uuid: node['uuid'],
-          amount: node['amount']['value'],
-          net_amount: node['netAmount']['value'],
-          transaction_type: node['type'],
-          transaction_kind: node['kind'],
-          transaction_expense_type: node['expense'] ? node['expense']['type'] : nil,
-          currency: node['amount']['currency'],
-          account: node['type'] == 'DEBIT' ? node['toAccount']['slug'] : node['fromAccount']['slug'],
-          account_name: node['type'] == 'DEBIT' ? node['toAccount']['name'] : node['fromAccount']['name'],
-          account_image_url: node['type'] == 'DEBIT' ? node['toAccount']['imageUrl'] : node['fromAccount']['imageUrl'],
-          order: node['order'],
-          created_at: node['createdAt'],
-          description: node['description']
-        }
+    with_lock do
+      seen = Set.new
+      expected = nil
+      loop do
+        offset = seen.size
+        response = fetch_transactions_from_graphql(offset: offset)
+        page = response.fetch('data').fetch('transactions')
+        expected ||= page.fetch('totalCount')
+        nodes = page.fetch('nodes')
+        unless page.fetch('offset') == offset && page.fetch('totalCount') == expected &&
+               offset + nodes.size <= expected && (expected.zero? || nodes.any?)
+          raise "Incomplete OC transaction import for #{slug} at offset #{offset} (expected #{expected} transactions)"
+        end
+
+        rows = nodes.map do |node|
+          uuid = node.fetch('uuid')
+          raise "Missing or repeated transaction UUID for #{slug} at offset #{offset}" unless uuid.present? && seen.add?(uuid)
+
+          transaction_attributes(node)
+        end
+        Transaction.upsert_all(rows, unique_by: :uuid) if rows.any?
+        break if seen.size == expected
       end
-      Transaction.upsert_all(transactions, unique_by: :uuid)
-      offset += 1000
+      raise ActiveRecord::RecordInvalid.new(self) unless update_stats
     end
-    update_stats
+  end
+
+  def transaction_attributes(node)
+    {
+      fund_id: id,
+      legacy_id: node['legacyId'],
+      uuid: node['uuid'],
+      amount: node['amount']['value'],
+      net_amount: node['netAmount']['value'],
+      transaction_type: node['type'],
+      transaction_kind: node['kind'],
+      transaction_expense_type: node['expense'] ? node['expense']['type'] : nil,
+      currency: node['amount']['currency'],
+      account: node['type'] == 'DEBIT' ? node['toAccount']['slug'] : node['fromAccount']['slug'],
+      account_name: node['type'] == 'DEBIT' ? node['toAccount']['name'] : node['fromAccount']['name'],
+      account_image_url: node['type'] == 'DEBIT' ? node['toAccount']['imageUrl'] : node['fromAccount']['imageUrl'],
+      order: node['order'],
+      created_at: node['createdAt'],
+      description: node['description']
+    }
   end
 
   def fetch_transactions_from_graphql(offset: 0)
@@ -576,6 +591,7 @@ class Fund < ApplicationRecord
       ) {
         transactions(
           account: $account
+          orderBy: { field: CREATED_AT, direction: ASC }
           limit: $limit
           offset: $offset
         ) {
@@ -644,7 +660,12 @@ class Fund < ApplicationRecord
       req.body = { query: query, variables: { account: { slug: oc_project_slug }, limit: 1000, offset: offset } }.to_json
     end
 
-    JSON.parse(resp.body)
+    raise "OC transaction request for #{slug} at offset #{offset} returned HTTP #{resp.status}" unless resp.success?
+    data = JSON.parse(resp.body)
+    if data['errors'].present?
+      raise "OC transaction request for #{slug} at offset #{offset} failed: #{data['errors'].pluck('message').join(', ')}"
+    end
+    data
   end
 
   def get_all_oc_payment_methods
