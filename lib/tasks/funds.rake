@@ -13,13 +13,21 @@ namespace :funds do
   end
 
   task payout: :environment do
-    Allocation.not_completed.find_each(&:payout)
-    AllocationMailer.github_sponsors_csv("benjam@opencollective.com").deliver_now
+    GithubSponsorsExport.run! do |export|
+      AllocationMailer.github_sponsors_csv("benjam@opencollective.com", export).deliver_now
+    end
   end
 
   task complete_allocations: :environment do
-    Invitation.delete_expired
-    Allocation.not_completed.each(&:complete!)
+    GithubSponsorsExport.with_payout_lock do
+      pending = GithubSponsorsExport.where(csv_data: nil).order(:payout_date).to_a
+      held = pending.flat_map { |export| export.plan.fetch('groups').pluck('allocation_id') }.uniq
+      Invitation.joins(:project_allocation).where.not(project_allocations: { allocation_id: held }).delete_expired
+      Allocation.not_completed.where.not(id: held).each(&:complete!)
+      if held.any?
+        raise GithubSponsorsExport::ReconciliationError, "Month-end close held allocations for unpublished payouts: #{pending.map(&:payout_date).join(', ')}"
+      end
+    end
   end
 
   task update_stats: :environment do

@@ -1,5 +1,7 @@
 class Admin::AllocationsController < Admin::ApplicationController
-  skip_before_action :require_basic_auth, only: [:github_sponsors, :github_sponsors_history]
+  skip_before_action :require_basic_auth, if: -> {
+    %w[github_sponsors github_sponsors_history].include?(action_name) && !request.format.json?
+  }
   
   def github_sponsors
     if params[:date].blank?
@@ -13,7 +15,15 @@ class Admin::AllocationsController < Admin::ApplicationController
       raise ActiveRecord::RecordNotFound
     end
 
-    csv_string = Allocation.github_sponsors_csv_export(Allocation.not_completed_as_of(date.end_of_day))
+    export = GithubSponsorsExport.find_by(payout_date: date)
+    if export&.csv_data
+      return render json: export.manifest if request.format.json?
+      csv_string = export.csv_data
+    elsif request.format.json? || !GithubSponsorsExport.legacy_date?(date)
+      raise ActiveRecord::RecordNotFound
+    else
+      csv_string = Allocation.github_sponsors_csv_export(Allocation.not_completed_as_of(date.end_of_day))
+    end
     send_data csv_string, filename: "github_sponsors-#{date.iso8601}.csv", type: "text/csv"
   end
 

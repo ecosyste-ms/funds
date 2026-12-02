@@ -278,9 +278,15 @@ class Allocation < ApplicationRecord
                        .sort_by { |platform, amount| -amount }
   end
 
-  def payout
-    project_allocations.reject(&:is_proxy_collective?).each(&:payout)
-    payout_proxy_collectives
+  def payout(export: nil)
+    records = project_allocations.preload(:project, :funding_source).to_a
+    if export
+      planned_ids = export.pay_planned_groups!(self, records.index_by(&:id))
+      records.reject! { |pa| planned_ids.include?(pa.id) }
+    end
+    proxies, others = records.partition(&:is_proxy_collective?)
+    others.each(&:payout)
+    payout_proxy_collectives(proxies.reject(&:paid?).reject(&:funding_rejected?), skip_sponsors: export.present?)
   end
 
   def payout_open_source_collectives
@@ -291,32 +297,20 @@ class Allocation < ApplicationRecord
     project_allocations.select(&:is_non_osc_collective?).each(&:payout)
   end
 
-  def payout_proxy_collectives
-    # Group proxy collective allocations by funding source
-    proxy_allocations = project_allocations.includes(:funding_source, :project)
+  def payout_proxy_collectives(proxy_allocations = nil, skip_sponsors: false)
+    proxy_allocations ||= project_allocations.includes(:funding_source, :project)
       .select(&:is_proxy_collective?)
       .reject(&:paid?)
       .reject(&:funding_rejected?)
 
-    grouped = proxy_allocations.group_by(&:funding_source_id)
-
-    grouped.each do |funding_source_id, allocations|
+    proxy_allocations.group_by(&:funding_source_id).each do |funding_source_id, allocations|
       funding_source = allocations.first.funding_source
       total_cents = allocations.sum(&:amount_cents)
       minimum_cents = funding_source.minimum_donation_ammount_cents
 
       if total_cents >= minimum_cents
-        # Aggregated amount meets minimum - send via proxy collective
-        puts "  Sending aggregated #{allocations.length} projects (#{total_cents} cents) to #{funding_source.url}"
-        result = allocations.first.send_aggregated_proxy_payout(allocations, total_cents)
-        if result
-          transaction do
-            allocations.each do |pa|
-              pa.update!(paid_at: Time.current)
-              pa.log_event('payout_completed', invitation_record: result, message: "Sent via aggregated proxy collective: #{funding_source.name}")
-            end
-          end
-        end
+        next if skip_sponsors && funding_source.platform == 'github.com'
+        pay_proxy_group(allocations, total_cents)
       else
         # Still below minimum even after aggregating - fall back to email invites
         puts "  Aggregated total (#{total_cents} cents) still below minimum (#{minimum_cents} cents) for #{funding_source.url}"
@@ -330,6 +324,19 @@ class Allocation < ApplicationRecord
           })
           pa.payout_via_email_invite
         end
+      end
+    end
+  end
+
+  def pay_proxy_group(projects, total_cents, export: nil)
+    expense = projects.first.send_aggregated_proxy_payout(projects, total_cents, verify_receipt: export.present?)
+    return unless expense
+
+    transaction do
+      export.record_expense!(projects, expense) if export
+      projects.each do |pa|
+        pa.update!(paid_at: Time.current)
+        pa.log_event('payout_completed', invitation_record: expense, message: "Sent via aggregated proxy collective: #{pa.funding_source.name}")
       end
     end
   end
@@ -354,10 +361,12 @@ class Allocation < ApplicationRecord
     project_allocations.includes(:funding_source).select{|pa| pa.funding_source.blank?}.length
   end
 
+  GITHUB_SPONSORS_CSV_HEADERS = ['Maintainer username', 'Sponsorship amount in USD'].freeze
+
   # GitHub Sponsors bulk uploads only accept whole dollar amounts
   def github_sponsors_csv_export
     CSV.generate do |csv|
-      csv << ['Maintainer username', 'Sponsorship amount in USD']
+      csv << GITHUB_SPONSORS_CSV_HEADERS
 
       grouped_allocations = project_allocations
         .select { |pa| pa.funding_source && pa.funding_source.platform == 'github.com' }
@@ -392,7 +401,7 @@ class Allocation < ApplicationRecord
   # GitHub Sponsors bulk uploads only accept whole dollar amounts
   def self.github_sponsors_csv_export(allocations)
     CSV.generate do |csv|
-      csv << ['Maintainer username', 'Sponsorship amount in USD']
+      csv << GITHUB_SPONSORS_CSV_HEADERS
 
       github_sponsors_grouped_allocations(allocations).each do |(maintainer, _), amount_cents|
         csv << [maintainer, amount_cents / 100]
@@ -416,9 +425,15 @@ class Allocation < ApplicationRecord
     CSV.generate do |csv|
       csv << ['Export date', 'Maintainer username', 'Sponsorship amount in USD']
 
-      github_sponsors_export_dates.each do |date|
-        github_sponsors_grouped_allocations(not_completed_as_of(date.end_of_day)).each do |(maintainer, _), amount_cents|
-          csv << [date.iso8601, maintainer, amount_cents / 100]
+      exports = GithubSponsorsExport.order(:payout_date).index_by(&:payout_date)
+      (github_sponsors_export_dates | exports.keys).sort.each do |date|
+        export = exports[date]
+        if export&.csv_data
+          CSV.parse(export.csv_data, headers: true).each { |row| csv << [date.iso8601, *row.fields] }
+        elsif date < (exports.keys.first || Date.current) && date < Date.current
+          github_sponsors_grouped_allocations(not_completed_as_of(date.end_of_day)).each do |(maintainer, _), amount_cents|
+            csv << [date.iso8601, maintainer, amount_cents / 100]
+          end
         end
       end
     end

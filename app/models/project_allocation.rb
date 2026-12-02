@@ -258,17 +258,17 @@ class ProjectAllocation < ApplicationRecord
     inv
   end
 
-  def send_aggregated_proxy_payout(allocations, total_cents)
+  def send_aggregated_proxy_payout(allocations, total_cents, verify_receipt: false)
     return if funding_rejected?
 
-    approved_proxy_expense(allocations, total_cents) do |vendor, reference|
+    approved_proxy_expense(allocations, total_cents, verify_receipt: verify_receipt) do |vendor, reference|
       project_names = allocations.map { |pa| pa.project.name }.join(', ')
       description = "Aggregated ecosystem allocation for #{project_names} on #{vendor.website} from #{fund.name}"
       send_aggregated_expense_to_vendor(vendor, total_cents, description, allocations, reference)
     end
   end
 
-  def approved_proxy_expense(allocations, total_cents)
+  def approved_proxy_expense(allocations, total_cents, verify_receipt: false)
     ids = allocations.map(&:id).sort
     vendor = funding_source.with_lock { find_or_create_proxy_collective(funding_source.url) }
     raise ProxyCollective::PayoutError, 'Could not create payout vendor' unless vendor
@@ -287,12 +287,14 @@ class ProjectAllocation < ApplicationRecord
     end
 
     failure = expense.with_lock do
+      verify = lambda do |receipt|
+        receipt['amount'] == total_cents && receipt['currency'] == 'USD' &&
+          receipt.dig('payee', 'slug') == vendor.slug && receipt.dig('account', 'slug') == fund.oc_project_slug
+      end
       if existing
-        synced = expense.sync do |receipt|
-          receipt['amount'] == total_cents && receipt['currency'] == 'USD' &&
-            receipt.dig('payee', 'slug') == vendor.slug && receipt.dig('account', 'slug') == fund.oc_project_slug
-        end
-        next "Could not verify vendor expense #{expense.member_invitation_id}" unless synced&.success?
+        next "Could not verify vendor expense #{expense.member_invitation_id}" unless expense.sync(&verify)&.success?
+      elsif verify_receipt && !verify.call(expense.data)
+        next "Could not verify vendor expense #{expense.member_invitation_id}"
       end
       next if Invitation::APPROVED_EXPENSE_STATUSES.include?(expense.status)
       if %w[DRAFT PENDING].include?(expense.status)
@@ -381,11 +383,8 @@ class ProjectAllocation < ApplicationRecord
           currency
           description
           legacyId
-          payee {
-            ... on Collective {
-              slug
-            }
-          }
+          account { slug }
+          payee { name slug }
         }
       }
     GQL
@@ -393,7 +392,6 @@ class ProjectAllocation < ApplicationRecord
     variables = {
       account: { slug: fund.oc_project_slug },
       expense: {
-        reference: reference,
         description: "#{fund.name} Ecosystem Funds Sponsorship for #{project_names}",
         longDescription: description,
         currency: "USD",
@@ -402,6 +400,7 @@ class ProjectAllocation < ApplicationRecord
         payee: {
           slug: vendor.slug
         },
+        reference: reference,
         payoutMethod: { type: "ACCOUNT_BALANCE" },
         tags: [vendor.platform, "ecosystem-fund", "aggregated"],
         accountingCategory: { id: "3vjrkx5l-mnv904qj-jmq8bwa7-zdygoe3d" }

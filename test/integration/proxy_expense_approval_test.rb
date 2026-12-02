@@ -112,7 +112,7 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
       raise Faraday::TimeoutError
     end
     Rails.application.load_tasks unless Rake::Task.task_defined?('funds:payout')
-    2.times { Rake::Task['funds:payout'].execute }
+    2.times { assert_raises(GithubSponsorsExport::ReconciliationError) { Rake::Task['funds:payout'].execute } }
     @members.last.payout
     @members.first.funding_source.update!(github_sponsors: { 'minimum_sponsorship_amount' => 250 })
     @allocation.payout
