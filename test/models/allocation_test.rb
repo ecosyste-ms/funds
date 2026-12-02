@@ -115,7 +115,7 @@ class AllocationTest < ActiveSupport::TestCase
 
     project1 = Project.create!(
       url: 'https://github.com/dtolnay/syn',
-      name: 'syn' * 35,
+      name: '日本語' * 35,
       licenses: ['mit'],
       registry_names: ['crates.io'],
       repository: { 'archived' => false },
@@ -183,7 +183,12 @@ class AllocationTest < ActiveSupport::TestCase
 
     expense = create_expense_calls.first['variables']['expense']
     assert_operator expense['description'].bytesize, :<=, 255
-    assert_operator expense['items'].first['description'].bytesize, :<=, 255
+    assert_predicate expense['description'], :valid_encoding?
+    assert expense['description'].start_with?(@fund.name)
+    assert expense['description'].end_with?('…')
+    assert_equal expense['longDescription'], expense['items'].first['description']
+    assert_includes expense['longDescription'], proxy_collective.website
+    assert expense['longDescription'].end_with?(@fund.name)
     [project1, project2, project3].each { |project| assert_includes expense['longDescription'], project.name }
 
     total_amount = expense['items'].sum { |i| i['amount'] }
