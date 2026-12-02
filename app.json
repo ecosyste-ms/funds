@@ -29,6 +29,10 @@
       "schedule": "0 0 * * *"
     },
     {
+      "command": "bundle exec rake funds:reconcile_payouts",
+      "schedule": "0 6 * * *"
+    },
+    {
       "command": "bundle exec rake funds:run_allocations",
       "schedule": "0 12 1 * *"
     },
