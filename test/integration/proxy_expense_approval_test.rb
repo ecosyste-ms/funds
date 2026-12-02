@@ -1,4 +1,5 @@
 require 'test_helper'
+require 'rake'
 
 class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
   setup do
@@ -18,17 +19,21 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
   end
 
   test 'a rejected payout method leaves every project unpaid and records the provider message' do
-    @vendor.update!(payout_method: nil)
-    setup_request = oc_request('createPayoutMethod').to_return(body: { errors: [{ message: 'Method denied' }] }.to_json)
+    vendor_data = { id: 'oc-vendor', legacyId: 987, slug: @vendor.slug, name: @vendor.name }
+    @vendor.destroy!
+    vendor_request = oc_request('createVendor').to_return(body: { data: { createVendor: vendor_data } }.to_json)
+    setup_request = oc_request('createPayoutMethod').to_return(status: 403, body: { errors: [{ message: 'Method denied' }] }.to_json)
     create_request = oc_request('createExpense')
 
     @allocation.payout
 
-    assert_requested setup_request
+    @allocation.payout
+    assert_requested vendor_request, times: 1
+    assert_requested setup_request, times: 2
     assert_not_requested create_request
     @members.each do |member|
       assert_nil member.reload.paid_at
-      assert member.events.errors.exists?(message: 'Method denied')
+      assert_equal ['HTTP 403: Method denied'] * 2, member.events.for_type('payout_failed').order(:id).pluck(:message)
       refute member.events.exists?(event_type: 'payout_completed')
     end
   end
@@ -85,6 +90,102 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
     assert_requested create_request, times: 1
     assert_requested approve_request, times: 1
     assert_requested sync_request, times: 2
+  end
+
+  test 'an unknown create outcome blocks retries by any member until reconciled' do
+    reference = nil
+    create_request = oc_request('createExpense').to_return do |req|
+      reference = JSON.parse(req.body).dig('variables', 'expense', 'reference')
+      raise Faraday::TimeoutError
+    end
+    Rails.application.load_tasks unless Rake::Task.task_defined?('funds:payout')
+    2.times { Rake::Task['funds:payout'].execute }
+    @members.last.payout
+    @members.first.funding_source.update!(github_sponsors: { 'minimum_sponsorship_amount' => 250 })
+    @allocation.payout
+    @members.last.update!(funding_source: nil)
+    @members.last.payout
+
+    attempt = ProjectAllocationEvent.for_type('proxy_expense_attempt').sole
+    assert_equal "funds-proxy-#{attempt.id}", reference
+    assert_equal 'pending', attempt.status
+    assert_equal @members.map(&:id).sort, attempt.metadata.fetch('allocation_ids')
+    assert_requested create_request, times: 1
+    @members.each do |member|
+      assert_nil member.reload.paid_at
+      assert_includes member.events.errors.for_type('payout_failed').last.message, reference
+    end
+  end
+
+  [nil, 'different-expense'].each do |id|
+    test "an approval receipt with ID #{id.inspect} cannot complete a different expense" do
+      oc_request('createExpense').to_return(body: { data: { createExpense: @receipt } }.to_json)
+      oc_request('processExpense').to_return(body: { data: { processExpense: { status: 'APPROVED', id: id }.compact } }.to_json)
+      @allocation.payout
+      @members.each do |member|
+        assert_nil member.reload.paid_at
+        assert_equal 1, member.events.errors.for_type('payout_failed').count
+      end
+    end
+  end
+
+  %w[PROCESSING SCHEDULED_FOR_PAYMENT].each do |status|
+    test "retry recognizes a verified #{status} expense after approval times out" do
+      create_request = oc_request('createExpense').to_return(body: { data: { createExpense: @receipt } }.to_json)
+      approve_request = oc_request('processExpense').to_timeout
+      sync_request = oc_request('expense(id:').to_return(body: { data: { expense: @receipt.merge(status: status) } }.to_json)
+      @allocation.payout
+      @allocation.payout
+      assert_requested create_request, times: 1
+      assert_requested approve_request, times: 1
+      assert_requested sync_request
+      @members.each do |member|
+        assert member.reload.paid_at
+        assert_equal '123', member.events.for_type('payout_completed').sole.invitation.member_invitation_id
+      end
+    end
+  end
+
+  test 'an unsaved local receipt leaves the remote reference available for reconciliation' do
+    creates = oc_request('createExpense').to_return(body: { data: { createExpense: @receipt } }.to_json)
+    Invitation.any_instance.stubs(:update!).raises(ActiveRecord::RecordInvalid.new(Invitation.new))
+    2.times { @allocation.payout }
+    attempt = ProjectAllocationEvent.for_type('proxy_expense_attempt').sole
+    assert attempt.pending?
+    assert_requested creates, times: 1
+    @members.each do |member|
+      assert_nil member.reload.paid_at
+      assert_includes member.events.for_type('payout_failed').first.message, "funds-proxy-#{attempt.id}"
+    end
+  end
+
+  test 'HTTP approval failure and a mismatched sync receipt keep the group unpaid' do
+    creates = oc_request('createExpense').to_return(body: { data: { createExpense: @receipt } }.to_json)
+    approvals = oc_request('processExpense').to_return(status: 403, body: { errors: [{ message: 'Approval denied' }] }.to_json)
+    oc_request('expense(id:').to_return(body: { data: { expense: @receipt.merge(legacyId: 999, status: 'PAID') } }.to_json)
+    2.times { @allocation.payout }
+    expense = Invitation.find_by!(member_invitation_id: '123')
+    assert expense.events.errors.exists?(event_type: 'expense_sync_failed', message: 'Missing or mismatched expense receipt')
+    assert_equal 'PENDING', expense.status
+    assert_requested creates, times: 1
+    assert_requested approvals, times: 1
+    @members.each do |member|
+      assert_nil member.reload.paid_at
+      assert_equal 'HTTP 403: Approval denied', member.events.for_type('payout_failed').first.message
+    end
+  end
+
+  test 'a locally deleted expense blocks creation and identifies the deleted expense' do
+    create_request = oc_request('createExpense').to_return(body: { data: { createExpense: @receipt } }.to_json)
+    oc_request('processExpense').to_timeout
+    @allocation.payout
+    Invitation.find_by!(member_invitation_id: '123').update!(deleted_at: Time.current)
+    @allocation.payout
+    assert_requested create_request, times: 1
+    @members.each do |member|
+      assert_nil member.reload.paid_at
+      assert_equal 'Reconcile deleted Open Collective expense 123', member.events.errors.for_type('payout_failed').last.message
+    end
   end
 
   test 'a single project cannot approve an expense belonging to a larger group' do

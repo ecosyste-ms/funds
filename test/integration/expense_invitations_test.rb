@@ -122,7 +122,8 @@ class ExpenseInvitationsTest < ActionDispatch::IntegrationTest
       request = stub_request(:post, /graphql\/v2/).to_return do |req|
         query = JSON.parse(req.body)['query']
         key = query.include?('processExpense') ? 'processExpense' : query.include?('createExpense') ? 'createExpense' : 'draftExpenseAndInviteUser'
-        { body: { data: { key => { id: 'expense-id', legacyId: 285877, status: 'DRAFT', draftKey: 'draft-key' } } }.to_json }
+        status = key == 'processExpense' ? 'APPROVED' : 'DRAFT'
+        { body: { data: { key => { id: 'expense-id', legacyId: 285877, status: status, draftKey: 'draft-key' } } }.to_json }
       end
 
       assert_no_difference('Invitation.count') do
@@ -130,6 +131,7 @@ class ExpenseInvitationsTest < ActionDispatch::IntegrationTest
       end
 
       assert_requested request, at_least_times: 1
+      assert @pa.reload.paid_at if %w[vendor aggregated].include?(payout_type)
       assert_equal original.id, @pa.reload.invitation.id
       assert_equal token, original.reload.token
       assert_not_nil original.accepted_at

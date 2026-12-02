@@ -1,4 +1,6 @@
 class Invitation < ApplicationRecord
+  APPROVED_EXPENSE_STATUSES = %w[APPROVED PROCESSING SCHEDULED_FOR_PAYMENT PAID].freeze
+
   validates :token, presence: true, uniqueness: true
 
   belongs_to :project_allocation
@@ -179,7 +181,7 @@ class Invitation < ApplicationRecord
 
     duration_ms = ((Time.current - start_time) * 1000).round
     unless response.success?
-      return log_event('expense_sync_failed', status: 'error', message: "HTTP #{response.status}")
+      return log_event('expense_sync_failed', status: 'error', message: OpenCollectiveApi.http_error(response))
     end
     response_body = JSON.parse(response.body)
 
@@ -318,7 +320,7 @@ class Invitation < ApplicationRecord
 
     duration_ms = ((Time.current - start_time) * 1000).round
     unless response.success?
-      log_event('expense_approved', status: 'error', message: "HTTP #{response.status}")
+      log_event('expense_approved', status: 'error', message: OpenCollectiveApi.http_error(response))
       return false
     end
 
@@ -326,7 +328,7 @@ class Invitation < ApplicationRecord
     confirmation = response_body.dig('data', 'processExpense') || {}
     new_status = confirmation['status']
     errors = response_body['errors']
-    if errors.present? || !%w[APPROVED PAID].include?(new_status) || (confirmation['id'] && confirmation['id'] != data['id'])
+    if errors.present? || !APPROVED_EXPENSE_STATUSES.include?(new_status) || confirmation['id'].blank? || confirmation['id'] != data['id']
       message = errors&.pluck('message')&.join(', ').presence || "Unconfirmed approval (status #{new_status.inspect})"
       log_event('expense_approved', status: 'error', message: message, metadata: { duration_ms: duration_ms })
       return false

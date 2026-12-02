@@ -149,7 +149,7 @@ class ProxyCollective < ApplicationRecord
       { 'Content-Type' => 'application/json' }
     )
 
-    raise PayoutError, "Payout method request returned HTTP #{response.status}" unless response.success?
+    raise PayoutError, OpenCollectiveApi.http_error(response) unless response.success?
 
     response_body = JSON.parse(response.body)
     if response_body['errors'].present?

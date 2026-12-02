@@ -22,6 +22,7 @@ class ProjectAllocationEvent < ApplicationRecord
     payout_osc_collective
     payout_non_osc_collective
     payout_proxy_collective
+    proxy_expense_attempt
     payout_expense_invite
     payout_completed
     payout_failed
