@@ -203,4 +203,135 @@ class GithubSponsorsExportTest < ActionDispatch::IntegrationTest
     get github_sponsors_dated_admin_allocations_path(date: Date.current.iso8601, format: :csv)
     assert_response :not_found
   end
+
+  test 'an unexpected error is recorded against its allocation and the rest of the payout still runs' do
+    stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createExpense') }.to_return do |req|
+      args = JSON.parse(req.body).fetch('variables')
+      pa = @projects.find { |p| p.fund.oc_project_slug == args.dig('account', 'slug') }
+      { body: { data: { createExpense: { id: pa.id.to_s, legacyId: pa.id, status: 'PENDING',
+        amount: args.dig('expense', 'items', 0, 'amount'), currency: 'USD',
+        account: args.fetch('account'), payee: { slug: @vendor.slug } } } }.to_json }
+    end
+    invites = stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('draftExpenseAndInviteUser') }
+      .to_return(body: { data: { draftExpenseAndInviteUser: { id: 'expense-id', legacyId: 285877, status: 'DRAFT', draftKey: 'key' } } }.to_json)
+    first = @projects.first
+    osc = create(:funding_source, platform: 'opencollective.com', url: 'https://opencollective.com/example', collective: { 'host' => 'opensource' })
+    broken = create(:project_allocation, allocation: first.allocation, fund: first.fund, funding_source: osc, amount_cents: 5000)
+    invited = create(:project_allocation, allocation: first.allocation, fund: first.fund, funding_source: nil, amount_cents: 5000,
+      project: create(:project, owner: { 'login' => 'example', 'email' => 'maintainer@example.com' }))
+    ProjectAllocation.any_instance.stubs(:send_to_osc_collective).raises(NoMethodError, 'token secret-token in message')
+    token = ENV['OPENCOLLECTIVE_TOKEN']
+    ENV['OPENCOLLECTIVE_TOKEN'] = 'secret-token'
+
+    error = nil
+    assert_emails(1) { error = assert_raises(Allocation::PayoutIncomplete) { @task.execute } }
+
+    assert_includes error.message, "project allocations #{broken.id} raised NoMethodError"
+    event = broken.events.errors.for_type('payout_failed').sole
+    assert_equal 'NoMethodError: token [FILTERED] in message', event.message
+    assert_equal 'NoMethodError', event.metadata['error_class']
+    assert_nil broken.reload.paid_at
+    assert_requested invites, times: 1
+    assert invited.reload.paid_at
+    assert @projects.all? { |pa| pa.reload.paid_at }
+    export = GithubSponsorsExport.sole
+    assert export.csv_data
+    assert_equal error.message, export.failure_reason
+  ensure
+    ENV['OPENCOLLECTIVE_TOKEN'] = token
+  end
+
+  def stub_vendor_expenses
+    stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createExpense') }.to_return do |req|
+      args = JSON.parse(req.body).fetch('variables')
+      pa = @projects.find { |p| p.fund.oc_project_slug == args.dig('account', 'slug') }
+      { body: { data: { createExpense: { id: pa.id.to_s, legacyId: pa.id, status: 'PENDING',
+        amount: args.dig('expense', 'items', 0, 'amount'), currency: 'USD',
+        account: args.fetch('account'), payee: { slug: @vendor.slug } } } }.to_json }
+    end
+  end
+
+  def osc_allocation_in(project)
+    osc = create(:funding_source, platform: 'opencollective.com', url: 'https://opencollective.com/example', collective: { 'host' => 'opensource' })
+    create(:project_allocation, allocation: project.allocation, fund: project.fund, funding_source: osc, amount_cents: 5000)
+  end
+
+  test 'a published export retries its failed payouts until they succeed or the allocation closes' do
+    stub_vendor_expenses
+    broken = osc_allocation_in(@projects.first)
+    ProjectAllocation.any_instance.stubs(:send_to_osc_collective).raises(NoMethodError, 'boom')
+    assert_raises(Allocation::PayoutIncomplete) { @task.execute }
+    export = GithubSponsorsExport.sole
+    assert export.csv_data
+    assert_match(/#{broken.id} raised NoMethodError/, export.failure_reason)
+    ProjectAllocation.any_instance.unstub(:send_to_osc_collective)
+    order = stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createOrder') }
+      .to_return(body: { data: { createOrder: { order: { id: 'order-id', status: 'PAID', amount: { value: 50.0, currency: 'USD' } } } } }.to_json)
+    published_at = export.manifest.fetch(:published_at)
+
+    travel(1.day) { @task.execute }
+
+    assert_requested order, times: 1
+    assert broken.reload.paid_at
+    assert_nil export.reload.failure_reason
+    assert_equal published_at, export.manifest.fetch(:published_at)
+  end
+
+  test 'a completed allocation is left out when a published export is resumed' do
+    stub_vendor_expenses
+    broken = osc_allocation_in(@projects.first)
+    ProjectAllocation.any_instance.stubs(:send_to_osc_collective).raises(NoMethodError, 'boom')
+    assert_raises(Allocation::PayoutIncomplete) { @task.execute }
+    ProjectAllocation.any_instance.unstub(:send_to_osc_collective)
+    broken.allocation.update!(completed_at: Time.current)
+    order = stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createOrder') }
+
+    @task.execute
+
+    assert_not_requested order
+    assert_nil broken.reload.paid_at
+    assert_nil GithubSponsorsExport.sole.failure_reason
+  end
+
+  test 'a group whose transaction rolls back leaves no receipt on the export' do
+    pa = @projects.first
+    export = GithubSponsorsExport.create!(payout_date: Date.current, plan: { 'allocation_ids' => [pa.allocation_id], 'groups' => [] })
+    expense = create(:invitation, project_allocation: pa, member_invitation_id: pa.id.to_s, status: 'APPROVED',
+      data: { 'legacyId' => pa.id, 'currency' => 'USD', 'amount' => pa.amount_cents, 'status' => 'APPROVED',
+        'account' => { 'slug' => pa.fund.oc_project_slug }, 'payee' => { 'slug' => @vendor.slug }, 'aggregated_allocation_ids' => [pa.id] })
+    pa.stubs(:send_aggregated_proxy_payout).returns(expense)
+    pa.stubs(:update!).raises(ActiveRecord::RecordInvalid.new(pa))
+
+    assert_raises(ActiveRecord::RecordInvalid) { pa.allocation.pay_proxy_group([pa], pa.amount_cents, export: export) }
+
+    assert_empty export.receipts
+    assert_empty export.reload.receipts
+  end
+
+  test 'a blocked publication reports the other failures from the run' do
+    stub_request(:post, /graphql\/v2/).with { |req| req.body.include?('createExpense') }
+      .to_return(body: { errors: [{ message: 'Expense rejected' }] }.to_json)
+    broken = osc_allocation_in(@projects.first)
+    ProjectAllocation.any_instance.stubs(:send_to_osc_collective).raises(NoMethodError, 'boom')
+
+    error = assert_raises(GithubSponsorsExport::ReconciliationError) { @task.execute }
+
+    assert_match(/Missing Open Collective expense/, error.message)
+    assert_match(/#{broken.id} raised NoMethodError/, error.message)
+    reason = GithubSponsorsExport.sole.failure_reason
+    assert_match(/Missing Open Collective expense/, reason)
+    assert_match(/#{broken.id} raised NoMethodError/, reason)
+  end
+
+  test 'a proxy group that cannot be totalled is recorded and later groups still pay' do
+    stub_vendor_expenses
+    patreon = create(:funding_source, platform: 'patreon.com', url: 'https://patreon.com/example')
+    broken = create(:project_allocation, allocation: @projects.first.allocation, fund: @projects.first.fund, funding_source: patreon, amount_cents: nil)
+
+    error = assert_raises(Allocation::PayoutIncomplete) { @task.execute }
+
+    assert_includes error.message, "project allocations #{broken.id} raised TypeError"
+    assert broken.events.errors.for_type('payout_failed').exists?
+    assert @projects.all? { |pa| pa.reload.paid_at }
+  end
 end
