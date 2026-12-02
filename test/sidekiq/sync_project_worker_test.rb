@@ -77,6 +77,17 @@ class SyncProjectWorkerTest < ActiveSupport::TestCase
     SyncProjectWorker.clear
   end
 
+  test 'an abandoned sync lock expires before the next nightly run' do
+    project = create(:project)
+    project.sync_async
+
+    digest = SyncProjectWorker.jobs.last.fetch('lock_digest')
+    ttl = Sidekiq.redis { |redis| redis.call('TTL', "#{digest}:LOCKED") }
+    assert_in_delta 12.hours.to_i, ttl, 5
+  ensure
+    SyncProjectWorker.clear
+  end
+
   test 'a failed canonical refresh preserves alias metadata and its last successful sync' do
     canonical = create(:project)
     project = create(:project, canonical_project: canonical, funding_links: ['https://patreon.com/stored'])
