@@ -310,10 +310,12 @@ class Allocation < ApplicationRecord
         puts "  Sending aggregated #{allocations.length} projects (#{total_cents} cents) to #{funding_source.url}"
         result = allocations.first.send_aggregated_proxy_payout(allocations, total_cents)
         if result
-          allocations.each { |pa| pa.update!(paid_at: Time.now) }
-          allocations.each { |pa| pa.log_event('payout_completed', message: "Sent via aggregated proxy collective: #{funding_source.name}") }
-        else
-          allocations.each { |pa| pa.log_event('payout_failed', status: 'error', message: "Failed aggregated proxy payout") }
+          transaction do
+            allocations.each do |pa|
+              pa.update!(paid_at: Time.current)
+              pa.log_event('payout_completed', invitation_record: result, message: "Sent via aggregated proxy collective: #{funding_source.name}")
+            end
+          end
         end
       else
         # Still below minimum even after aggregating - fall back to email invites

@@ -1,4 +1,5 @@
 class ProxyCollective < ApplicationRecord
+  class PayoutError < StandardError; end
 
   def self.find_or_create_by_website(url)
     find_by_website(url) || create_by_website(url)
@@ -110,8 +111,14 @@ class ProxyCollective < ApplicationRecord
     self.class.username_from_url(name, platform)
   end
 
+  def ensure_payout_method!
+    with_lock do
+      raise PayoutError, 'Missing vendor payout method' unless set_payout_method
+    end
+  end
+
   def set_payout_method
-    return if payout_method.present?
+    return true if payout_method.present?
     
     query = <<-GRAPHQL
       mutation CreatePayoutMethod($payoutMethod: PayoutMethodInput!, $account: AccountReferenceInput!) {
@@ -148,16 +155,16 @@ class ProxyCollective < ApplicationRecord
       { 'Content-Type' => 'application/json' }
     )
 
-    response_body = JSON.parse(response.body)
+    raise PayoutError, OpenCollectiveApi.http_error(response) unless response.success?
 
-    if response_body['errors']
-      puts "Error creating payout method: #{response_body['errors']}"
-      nil
-    else
-      payout_method = response_body['data']
-      puts "Payout method created: #{payout_method}"
-      update!(payout_method: payout_method)
+    response_body = JSON.parse(response.body)
+    if response_body['errors'].present?
+      raise PayoutError, response_body['errors'].pluck('message').join(', ')
     end
+    unless response_body.dig('data', 'createPayoutMethod', 'id').present?
+      raise PayoutError, 'Open Collective did not return a payout method ID'
+    end
+    update!(payout_method: response_body.fetch('data'))
   end
 
   def destroy_vendor

@@ -118,11 +118,12 @@ class ExpenseInvitationsTest < ActionDispatch::IntegrationTest
       @pa.update!(funding_source: source)
       vendor = create(:proxy_collective, name: source.url, website: source.url)
       ProxyCollective.stubs(:find_or_create_by_website).returns(vendor)
-      ProxyCollective.any_instance.stubs(:set_payout_method)
+      ProxyCollective.any_instance.stubs(:set_payout_method).returns(true)
       request = stub_request(:post, /graphql\/v2/).to_return do |req|
         query = JSON.parse(req.body)['query']
         key = query.include?('processExpense') ? 'processExpense' : query.include?('createExpense') ? 'createExpense' : 'draftExpenseAndInviteUser'
-        { body: { data: { key => { id: 'expense-id', legacyId: 285877, status: 'DRAFT', draftKey: 'draft-key' } } }.to_json }
+        status = key == 'processExpense' ? 'APPROVED' : 'DRAFT'
+        { body: { data: { key => { id: 'expense-id', legacyId: 285877, status: status, draftKey: 'draft-key' } } }.to_json }
       end
 
       assert_no_difference('Invitation.count') do
@@ -130,6 +131,7 @@ class ExpenseInvitationsTest < ActionDispatch::IntegrationTest
       end
 
       assert_requested request, at_least_times: 1
+      assert @pa.reload.paid_at if %w[vendor aggregated].include?(payout_type)
       assert_equal original.id, @pa.reload.invitation.id
       assert_equal token, original.reload.token
       assert_not_nil original.accepted_at
