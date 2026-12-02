@@ -241,7 +241,7 @@ class ProjectAllocation < ApplicationRecord
         },
         items: [
           {
-            description: expense_invite_title,
+            description: expense_invite_item_title,
             longDescription: expense_invite_description,
             amount: amount_cents,
             currency: "USD"
@@ -435,7 +435,7 @@ class ProjectAllocation < ApplicationRecord
         },
         items: [
           {
-            description: expense_invite_title,
+            description: expense_invite_item_title,
             longDescription: expense_invite_description,
             amount: amount_cents,
             currency: "USD"
@@ -512,6 +512,10 @@ class ProjectAllocation < ApplicationRecord
   end
 
   def expense_invite_title
+    expense_invite_item_title.truncate_bytes(EXPENSE_TITLE_MAX_BYTES)
+  end
+
+  def expense_invite_item_title
     "#{fund.name} Ecosystem Funds Sponsorship Invitation for #{project.name}"
   end
 
@@ -549,7 +553,7 @@ class ProjectAllocation < ApplicationRecord
     variables = {
       account: { slug: fund.oc_project_slug },
       expense: {
-        description: expense_invite_title.truncate_bytes(EXPENSE_TITLE_MAX_BYTES),
+        description: expense_invite_title,
         longDescription: description,
         currency: "USD",
         type: "INVOICE",
@@ -610,7 +614,7 @@ class ProjectAllocation < ApplicationRecord
     variables = {
       account: { slug: fund.oc_project_slug },
       expense: {
-        description: expense_invite_title.truncate_bytes(EXPENSE_TITLE_MAX_BYTES),
+        description: expense_invite_title,
         longDescription: description,
         currency: "USD",
         type: "INVOICE",

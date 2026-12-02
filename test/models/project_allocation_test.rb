@@ -113,9 +113,8 @@ class ProjectAllocationTest < ActiveSupport::TestCase
     source = create(:funding_source, platform: 'github.com', url: 'https://github.com/sponsors/example')
     project = create(:project, name: '日本語' * 80, funding_source: source)
     pa = create(:project_allocation, project: project, funding_source: source, amount_cents: 10000)
-    vendor = create(:proxy_collective, name: source.url, website: source.url)
+    vendor = create(:proxy_collective, name: source.url, website: source.url, payout_method: { 'id' => 'method-id' })
     ProxyCollective.stubs(:find_or_create_by_website).with(source.url).returns(vendor)
-    vendor.stubs(:set_payout_method)
     stub_request(:post, /opencollective/).with { |req| JSON.parse(req.body)['query'].include?('createExpense') }.to_return do |request|
       expense = JSON.parse(request.body).fetch('variables').fetch('expense')
       assert_operator expense.fetch('description').bytesize, :<=, 255
