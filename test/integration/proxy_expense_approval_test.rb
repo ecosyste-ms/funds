@@ -56,10 +56,22 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
       refute member.events.exists?(event_type: 'payout_completed')
     end
 
+    @vendor.update!(payout_method: nil)
+    setup_request = oc_request('createPayoutMethod').to_return(
+      { status: 403, body: { errors: [{ message: 'Method denied' }] }.to_json },
+      { body: { data: { createPayoutMethod: { id: 'method-id' } } }.to_json })
     @allocation.payout
 
+    assert_requested approve_request, times: 1
+    @members.each do |member|
+      assert_nil member.reload.paid_at
+      assert member.events.errors.exists?(event_type: 'payout_failed', message: 'HTTP 403: Method denied', invitation: expense)
+    end
+    @allocation.payout
+
+    assert_requested setup_request, times: 2
     assert_requested create_request, times: 1
-    assert_requested sync_request, times: 1
+    assert_requested sync_request, times: 2
     assert_requested approve_request, times: 2
     assert_equal 'APPROVED', expense.reload.status
     @members.each do |member|
@@ -80,6 +92,7 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
 
     member.payout
     assert_nil member.reload.paid_at
+    @vendor.update!(payout_method: nil)
     member.payout
     assert_nil member.reload.paid_at
     refute member.funded?

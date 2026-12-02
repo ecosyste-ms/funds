@@ -296,6 +296,7 @@ class ProjectAllocation < ApplicationRecord
       end
       next if Invitation::APPROVED_EXPENSE_STATUSES.include?(expense.status)
       if %w[DRAFT PENDING].include?(expense.status)
+        vendor.ensure_payout_method! if existing
         next if expense.approve_expense
         next expense.events.errors.for_type('expense_approved').last.message
       end
@@ -317,9 +318,7 @@ class ProjectAllocation < ApplicationRecord
       pending = pending_proxy_attempt(ids)
       raise ProxyCollective::PayoutError, "Reconcile expense reference funds-proxy-#{pending.id} before retrying" if pending
 
-      vendor.with_lock do
-        raise ProxyCollective::PayoutError, 'Missing vendor payout method' unless vendor.set_payout_method
-      end
+      vendor.ensure_payout_method!
       [nil, log_event('proxy_expense_attempt', status: 'pending',
         metadata: { allocation_ids: ids, vendor_slug: vendor.slug, amount_cents: total_cents })]
     end

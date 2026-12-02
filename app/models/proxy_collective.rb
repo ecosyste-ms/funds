@@ -111,6 +111,12 @@ class ProxyCollective < ApplicationRecord
     self.class.username_from_url(name, platform)
   end
 
+  def ensure_payout_method!
+    with_lock do
+      raise PayoutError, 'Missing vendor payout method' unless set_payout_method
+    end
+  end
+
   def set_payout_method
     return true if payout_method.present?
     
