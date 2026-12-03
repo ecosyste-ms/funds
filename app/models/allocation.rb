@@ -278,15 +278,40 @@ class Allocation < ApplicationRecord
                        .sort_by { |platform, amount| -amount }
   end
 
+  class PayoutIncomplete < StandardError; end
+
   def payout(export: nil)
+    failures = []
     records = project_allocations.preload(:project, :funding_source).to_a
     if export
-      planned_ids = export.pay_planned_groups!(self, records.index_by(&:id))
+      planned_ids = export.pay_planned_groups!(self, records.index_by(&:id), failures)
       records.reject! { |pa| planned_ids.include?(pa.id) }
     end
     proxies, others = records.partition(&:is_proxy_collective?)
-    others.each(&:payout)
-    payout_proxy_collectives(proxies.reject(&:paid?).reject(&:funding_rejected?), skip_sponsors: export.present?)
+    others.each { |pa| isolate_payout([pa], failures) { pa.payout } }
+    payout_proxy_collectives(proxies.reject(&:paid?).reject(&:funding_rejected?), skip_sponsors: export.present?, failures: failures)
+    raise PayoutIncomplete, "Allocation #{id}: #{failures.join('; ')}" if failures.any?
+  end
+
+  # Records an unexpected error against the allocations and lets the run continue;
+  # pending payout attempts still block any retry of a request that reached Open Collective.
+  def isolate_payout(records, failures)
+    return yield unless failures
+
+    begin
+      yield
+    rescue StandardError => error
+      record_payout_error(records, failures, error)
+    end
+  end
+
+  def record_payout_error(records, failures, error)
+    message = error.message.to_s
+    message = message.gsub(ENV['OPENCOLLECTIVE_TOKEN'], '[FILTERED]') if ENV['OPENCOLLECTIVE_TOKEN'].present?
+    records.each do |pa|
+      pa.log_event('payout_failed', status: 'error', message: "#{error.class}: #{message.truncate(200)}", metadata: { error_class: error.class.name })
+    end
+    failures << "project allocations #{records.map(&:id).join(', ')} raised #{error.class}"
   end
 
   def payout_open_source_collectives
@@ -297,33 +322,37 @@ class Allocation < ApplicationRecord
     project_allocations.select(&:is_non_osc_collective?).each(&:payout)
   end
 
-  def payout_proxy_collectives(proxy_allocations = nil, skip_sponsors: false)
+  def payout_proxy_collectives(proxy_allocations = nil, skip_sponsors: false, failures: nil)
     proxy_allocations ||= project_allocations.includes(:funding_source, :project)
       .select(&:is_proxy_collective?)
       .reject(&:paid?)
       .reject(&:funding_rejected?)
 
     proxy_allocations.group_by(&:funding_source_id).each do |funding_source_id, allocations|
-      funding_source = allocations.first.funding_source
-      total_cents = allocations.sum(&:amount_cents)
-      minimum_cents = funding_source.minimum_donation_ammount_cents
+      isolate_payout(allocations, failures) { payout_proxy_group(allocations, skip_sponsors: skip_sponsors, failures: failures) }
+    end
+  end
 
-      if total_cents >= minimum_cents
-        next if skip_sponsors && funding_source.platform == 'github.com'
-        pay_proxy_group(allocations, total_cents)
-      else
-        # Still below minimum even after aggregating - fall back to email invites
-        puts "  Aggregated total (#{total_cents} cents) still below minimum (#{minimum_cents} cents) for #{funding_source.url}"
-        puts "  Falling back to email invites for #{allocations.length} projects"
-        allocations.each do |pa|
-          pa.log_event('payout_skipped', status: 'success', message: "Aggregated total below minimum, falling back to email", metadata: {
-            funding_source_url: funding_source.url,
-            individual_amount_cents: pa.amount_cents,
-            aggregated_total_cents: total_cents,
-            minimum_cents: minimum_cents
-          })
-          pa.payout_via_email_invite
-        end
+  def payout_proxy_group(allocations, skip_sponsors:, failures:)
+    funding_source = allocations.first.funding_source
+    total_cents = allocations.sum(&:amount_cents)
+    minimum_cents = funding_source.minimum_donation_ammount_cents
+
+    if total_cents >= minimum_cents
+      return if skip_sponsors && funding_source.platform == 'github.com'
+      pay_proxy_group(allocations, total_cents)
+    else
+      # Still below minimum even after aggregating - fall back to email invites
+      puts "  Aggregated total (#{total_cents} cents) still below minimum (#{minimum_cents} cents) for #{funding_source.url}"
+      puts "  Falling back to email invites for #{allocations.length} projects"
+      allocations.each do |pa|
+        pa.log_event('payout_skipped', status: 'success', message: "Aggregated total below minimum, falling back to email", metadata: {
+          funding_source_url: funding_source.url,
+          individual_amount_cents: pa.amount_cents,
+          aggregated_total_cents: total_cents,
+          minimum_cents: minimum_cents
+        })
+        isolate_payout([pa], failures) { pa.payout_via_email_invite }
       end
     end
   end
@@ -339,6 +368,10 @@ class Allocation < ApplicationRecord
         pa.log_event('payout_completed', invitation_record: expense, message: "Sent via aggregated proxy collective: #{pa.funding_source.name}")
       end
     end
+  rescue StandardError
+    # A rolled-back receipt would otherwise stay on the in-memory export and be saved by the next group.
+    export&.reload
+    raise
   end
 
   def payout_invited

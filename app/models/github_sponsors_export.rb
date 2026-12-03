@@ -8,23 +8,31 @@ class GithubSponsorsExport < ApplicationRecord
   end
 
   def self.run!(date = Date.current)
-    with_payout_lock do
+    incomplete = []
+    result = with_payout_lock do
+      # A published export whose other payouts failed is resumed until they succeed or month-end close completes them.
+      where.not(csv_data: nil).where.not(failure_reason: [nil, '']).order(:payout_date).each do |export|
+        incomplete.concat(export.resume!)
+      end
+
       pending = where(csv_data: nil).order(:payout_date).to_a
       pending.each do |export|
-        export.resume!
+        incomplete.concat(export.resume!)
         yield export if block_given?
       end
 
       if pending.any?
-        return pending.last if pending.last.payout_date == date || date.day != 15
+        next pending.last if pending.last.payout_date == date || date.day != 15
         previous_ids = pending.flat_map { |export| export.plan.fetch('allocation_ids') }
-        return pending.last unless Allocation.not_completed.where.not(id: previous_ids).exists?
+        next pending.last unless Allocation.not_completed.where.not(id: previous_ids).exists?
       end
       export = find_by(payout_date: date) || snapshot!(date)
-      export.resume! unless export.csv_data
+      incomplete.concat(export.resume!) unless export.csv_data
       yield export if block_given?
       export
     end
+    raise Allocation::PayoutIncomplete, incomplete.join("\n") if incomplete.any?
+    result
   end
 
   def self.with_payout_lock
@@ -54,10 +62,20 @@ class GithubSponsorsExport < ApplicationRecord
   end
 
   def resume!
-    Allocation.where(id: plan.fetch('allocation_ids')).find_each { |allocation| allocation.payout(export: self) }
-    publish!
+    incomplete = []
+    Allocation.where(id: plan.fetch('allocation_ids')).not_completed.find_each do |allocation|
+      allocation.payout(export: self)
+    rescue Allocation::PayoutIncomplete => error
+      incomplete << error.message
+    end
+    publish! unless csv_data
+    # update_column leaves updated_at, the manifest's published_at, unchanged.
+    update_column(:failure_reason, incomplete.join("\n").presence)
+    incomplete
   rescue StandardError => error
-    update!(failure_reason: error.is_a?(ReconciliationError) ? error.message : error.class.name)
+    reason = error.is_a?(ReconciliationError) ? error.message : error.class.name
+    update_column(:failure_reason, [reason, *incomplete].join("\n"))
+    raise ReconciliationError, [error.message, *incomplete].join("\n") if error.is_a?(ReconciliationError) && incomplete.present?
     raise
   end
 
@@ -74,7 +92,7 @@ class GithubSponsorsExport < ApplicationRecord
     end
   end
 
-  def pay_planned_groups!(allocation, records)
+  def pay_planned_groups!(allocation, records, failures = nil)
     planned_ids = Set.new
     plan.fetch('groups').each do |group|
       next unless group.fetch('allocation_id') == allocation.id
@@ -83,13 +101,15 @@ class GithubSponsorsExport < ApplicationRecord
       next if receipts.key?(ids.first.to_s)
 
       projects = records.values_at(*ids).compact
-      eligible = projects.select { |pa| pa.funding_source&.platform == 'github.com' && !pa.funding_rejected? }
-      unless self.class.plan_for(allocation, eligible) == [group] && projects.none?(&:paid?)
-        raise ReconciliationError, "GitHub Sponsors allocations changed for #{group.fetch('username')} in allocation #{allocation.id}"
+      allocation.isolate_payout(projects, failures) do
+        eligible = projects.select { |pa| pa.funding_source&.platform == 'github.com' && !pa.funding_rejected? }
+        unless self.class.plan_for(allocation, eligible) == [group] && projects.none?(&:paid?)
+          raise ReconciliationError, "GitHub Sponsors allocations changed for #{group.fetch('username')} in allocation #{allocation.id}"
+        end
+        allocation.pay_proxy_group(projects, projects.sum(&:amount_cents), export: self)
+      rescue ReconciliationError => error
+        projects.each { |pa| pa.log_event('payout_failed', status: 'error', message: error.message) }
       end
-      allocation.pay_proxy_group(projects, projects.sum(&:amount_cents), export: self)
-    rescue ReconciliationError => error
-      projects.each { |pa| pa.log_event('payout_failed', status: 'error', message: error.message) }
     end
     planned_ids
   end
