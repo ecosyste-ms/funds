@@ -32,6 +32,11 @@ namespace :funds do
     Allocation.not_completed.find_each(&:send_invitations)
   end
 
+  desc 'Resolve pending payout attempts against Open Collective by their reference'
+  task reconcile_payouts: :environment do
+    PayoutReconciliation.run
+  end
+
   task payout: :environment do
     GithubSponsorsExport.run! do |export|
       AllocationMailer.github_sponsors_csv("benjam@opencollective.com", export).deliver_now

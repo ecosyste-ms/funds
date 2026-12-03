@@ -888,12 +888,12 @@ class ProjectAllocation < ApplicationRecord
     end
   end
 
-  def record_expense_invitation(data)
+  def record_expense_invitation(data, email: contact_email)
     with_lock do
       inv = reload_invitation
       inv = nil if inv&.member_invitation_id.present? && inv.member_invitation_id != data['legacyId'].to_s
-      inv = nil if inv && contact_email.present? && !inv.email.to_s.casecmp?(contact_email)
-      inv ||= Invitation.new(project_allocation: self, email: contact_email)
+      inv = nil if inv && email.present? && !inv.email.to_s.casecmp?(email)
+      inv ||= Invitation.new(project_allocation: self, email: email)
       inv.update!(status: data['status'], member_invitation_id: data['legacyId'], data: data)
       association(:invitation).reset
       inv
@@ -959,8 +959,11 @@ class ProjectAllocation < ApplicationRecord
 
     order_ids = events.successes.for_type('payout_osc_collective')
       .select(Arel.sql("metadata #>> '{response,createOrder,order,id}'"))
+    reconciled_ids = events.successes.for_type('payout_attempt').where("metadata->>'kind' = 'osc'")
+      .select(Arel.sql("metadata->>'receipt_id'"))
     debits = fund.transactions.expenses.where(transaction_kind: 'BALANCE_TRANSFER', currency: 'USD', amount: -amount_cents / 100.0)
-    debits.where("transactions.order->>'id' IN (?)", order_ids).first || LegacyTransfer.find(self, debits)
+    debits.where("transactions.order->>'id' IN (?) OR transactions.order->>'id' IN (?)", order_ids, reconciled_ids).first ||
+      LegacyTransfer.find(self, debits)
   end
 
   def payment_status
