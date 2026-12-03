@@ -37,7 +37,9 @@ class CommittedFundsTest < ActiveSupport::TestCase
     attempted.log_event('payout_attempt', status: 'pending', metadata: { kind: 'osc', allocation_ids: [attempted.id] })
     create(:invitation, project_allocation: previous_allocation(9000), member_invitation_id: nil)
     held = create(:allocation, fund: @fund, year: 2020, month: 2, created_at: Time.zone.local(2020, 2, 1))
-    create(:project_allocation, fund: @fund, allocation: held, amount_cents: 6000, project: create(:project, funding_rejected: nil))
+    create(:project_allocation, fund: @fund, allocation: held, amount_cents: 6000, project: create(:project, funding_rejected: nil),
+      funding_source: create(:funding_source, platform: 'github.com', url: 'https://github.com/sponsors/example'))
+    create(:project_allocation, fund: @fund, allocation: held, amount_cents: 3000, project: create(:project, funding_rejected: false))
     create(:project_allocation, fund: @fund, allocation: held, amount_cents: 1000, project: create(:project, funding_rejected: true))
     create(:project_allocation, fund: @fund, allocation: held, amount_cents: 2000, paid_at: 1.day.ago)
 
@@ -98,7 +100,8 @@ class CommittedFundsTest < ActiveSupport::TestCase
   test 'each open expense is counted once at its Open Collective amount' do
     held = create(:allocation, fund: @fund, year: 2020, month: 2, created_at: Time.zone.local(2020, 2, 1))
     owner = create(:project_allocation, fund: @fund, allocation: held, amount_cents: 10000, paid_at: 1.day.ago)
-    elsewhere = create(:project_allocation, fund: @fund, allocation: create(:allocation, fund: @fund, year: 2020, month: 3, created_at: Time.zone.local(2020, 3, 1)), amount_cents: 7000)
+    elsewhere = create(:project_allocation, fund: @fund, allocation: create(:allocation, fund: @fund, year: 2020, month: 3, created_at: Time.zone.local(2020, 3, 1)), amount_cents: 7000,
+      funding_source: create(:funding_source, platform: 'github.com', url: 'https://github.com/sponsors/elsewhere'))
     create(:invitation, project_allocation: owner, member_invitation_id: '10', status: 'APPROVED',
       data: { 'status' => 'APPROVED', 'amount' => 30000, 'aggregated_allocation_ids' => [owner.id, elsewhere.id] })
     create(:invitation, project_allocation: owner, member_invitation_id: '10', status: 'APPROVED', data: { 'status' => 'APPROVED', 'amount' => 30000 })

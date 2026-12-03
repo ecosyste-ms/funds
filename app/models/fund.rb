@@ -223,9 +223,11 @@ class Fund < ApplicationRecord
         covered.merge(ids)
       end
 
-      # An allocation held open past month-end close still pays its unpaid projects on the next run.
+      # An allocation held open past month-end close pays its unpaid projects on the next run, but only
+      # those with a payout route; the rest return to the balance like any unclaimed allocation.
       total + project_allocations.unpaid.joins(:allocation, :project).where(allocations: { completed_at: nil })
-        .where(projects: { funding_rejected: [false, nil] }).where.not(id: covered.to_a).sum(:amount_cents)
+        .where(projects: { funding_rejected: [false, nil] }).where.not(id: covered.to_a)
+        .preload(:project, :funding_source).select(&:payout_route?).sum(&:amount_cents)
     end
   end
 

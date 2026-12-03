@@ -90,6 +90,10 @@ class ProjectAllocation < ApplicationRecord
     funding_source && funding_source.approved? && funding_source.platform != 'opencollective.com'
   end
 
+  def payout_route?
+    is_osc_collective? || is_non_osc_collective? || approved_funding_source? || (project.present? && contact_email.present?)
+  end
+
   def is_invited?
     invitation.present?
   end
