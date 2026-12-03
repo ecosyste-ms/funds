@@ -203,14 +203,16 @@ class Allocation < ApplicationRecord
   end
   
   def save_project_allocations(allocations, minimum_allocation, maxs, weights)
+    # Only approved platforms can be paid through Open Source Collective; other projects get the email invite.
+    approved_ids = FundingSource.approved.where(id: allocations.pluck(:funding_source_id).compact).pluck(:id).to_set
     allocations.each do |allocation|
       next if allocation[:allocation] < minimum_allocation
-  
+
       ProjectAllocation.create!(
         project_id: allocation[:project_id],
         allocation_id: self.id,
         fund_id: fund.id,
-        funding_source_id: allocation[:funding_source_id],
+        funding_source_id: (allocation[:funding_source_id] if approved_ids.include?(allocation[:funding_source_id])),
         amount_cents: allocation[:allocation],
         score: allocation[:score]
       )

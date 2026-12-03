@@ -131,6 +131,13 @@ class ProjectTest < ActiveSupport::TestCase
     assert_equal 'opencollective.com', project.stored_preferred_funding_platform
   end
 
+  test 'an approved platform is preferred over an earlier unapproved one' do
+    project = create(:project, funding_links: ['https://polar.sh/example', 'https://liberapay.com/example'])
+
+    assert_equal 'liberapay.com', project.preferred_funding_platform
+    assert_equal 'https://liberapay.com/example', project.link_for_preferred_platform
+  end
+
   test 'stored preferred funding link is nil and platform unknown without any funding' do
     project = create(:project)
 
