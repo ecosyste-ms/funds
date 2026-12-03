@@ -1,5 +1,8 @@
 class Invitation < ApplicationRecord
   APPROVED_EXPENSE_STATUSES = %w[APPROVED PROCESSING SCHEDULED_FOR_PAYMENT PAID].freeze
+  FINAL_EXPENSE_STATUSES = %w[PAID REJECTED CANCELED INVITE_DECLINED SPAM DELETED].freeze
+
+  class SyncError < StandardError; end
 
   validates :token, presence: true, uniqueness: true
 
@@ -27,12 +30,35 @@ class Invitation < ApplicationRecord
     end
   end
 
+  # The local status can lag behind Open Collective, so refresh it before deleting a draft
+  # a maintainer may already have submitted.
+  # Returns the allocation ids of expired drafts that could not be confirmed and deleted,
+  # so month-end close can hold those allocations instead of rolling them over unrecorded.
   def self.delete_expired
+    unresolved = Set.new
     Invitation.draft.not_deleted.find_each do |invitation|
-      invitation.delete_expense if invitation.expired?
+      next unless invitation.expired?
+      invitation.delete_expense if invitation.sync&.success? && invitation.expired?
+      invitation.reload
+      unresolved << invitation.project_allocation.allocation_id if invitation.expired? && invitation.deleted_at.nil?
     rescue => e
       Rails.logger.error "Invitation #{invitation.id} delete_expense raised: #{e.class} #{e.message.to_s.truncate(200)}"
+      unresolved << invitation.project_allocation&.allocation_id
     end
+    unresolved.to_a.compact
+  end
+
+  def self.sync_open_expenses
+    failed = []
+    not_deleted.where.not(member_invitation_id: [nil, '']).find_each do |invitation|
+      next if FINAL_EXPENSE_STATUSES.include?(invitation.status)
+      failed << invitation.member_invitation_id unless invitation.sync&.success?
+    rescue StandardError => error
+      invitation.log_event('expense_sync_failed', status: 'error', message: "#{error.class}: #{error.message.to_s.truncate(200)}",
+        metadata: { error_class: error.class.name })
+      failed << invitation.member_invitation_id
+    end
+    raise SyncError, "Could not sync Open Collective expenses #{failed.join(', ')}" if failed.any?
   end
 
   def project
@@ -184,6 +210,7 @@ class Invitation < ApplicationRecord
       return log_event('expense_sync_failed', status: 'error', message: OpenCollectiveApi.http_error(response))
     end
     response_body = JSON.parse(response.body)
+    return log_event('expense_sync_failed', status: 'error', message: 'Response body is not a JSON object') unless response_body.is_a?(Hash)
 
     if response_body['errors'].present?
       return log_event('expense_sync_failed', status: 'error',
@@ -192,6 +219,15 @@ class Invitation < ApplicationRecord
     end
 
     receipt = response_body.dig('data', 'expense')
+    if receipt.nil? && response_body['data'].is_a?(Hash) && response_body['data'].key?('expense')
+      if deleted_at.present?
+        return events.successes.for_type('expense_deleted').order(:id).last ||
+          log_event('expense_synced', metadata: { duration_ms: duration_ms, old_status: 'DELETED', new_status: 'DELETED' })
+      end
+      old_status = status
+      update!(status: 'DELETED', deleted_at: Time.current)
+      return log_event('expense_deleted', metadata: { duration_ms: duration_ms, old_status: old_status, source: 'open_collective' })
+    end
     unless receipt && receipt['legacyId'].to_s == member_invitation_id.to_s && receipt['id'].present? && receipt['status'].present?
       return log_event('expense_sync_failed', status: 'error', message: 'Missing or mismatched expense receipt')
     end

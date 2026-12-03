@@ -75,6 +75,7 @@ class InvitationTest < ActiveSupport::TestCase
     create(:invitation, status: 'DRAFT')
 
     Invitation.any_instance.stubs(:expired?).returns(true)
+    Invitation.any_instance.stubs(:sync).returns(ProjectAllocationEvent.new(status: 'success'))
     Invitation.any_instance.expects(:delete_expense).twice.raises(JSON::ParserError, 'boom')
 
     assert_nothing_raised { Invitation.delete_expired }

@@ -5,6 +5,7 @@ class WebhooksController < ActionController::API
     collective.expense.approved
     collective.expense.unapproved
     collective.expense.rejected
+    collective.expense.deleted
     collective.expense.paid
     collective.expense.unpaid
     collective.expense.processing
