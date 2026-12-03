@@ -16,10 +16,7 @@ class GithubSponsorsExport < ApplicationRecord
       end
 
       pending = where(csv_data: nil).order(:payout_date).to_a
-      pending.each do |export|
-        incomplete.concat(export.resume!)
-        yield export if block_given?
-      end
+      pending.each { |export| incomplete.concat(export.resume!) }
 
       if pending.any?
         next pending.last if pending.last.payout_date == date || date.day != 15
@@ -28,7 +25,6 @@ class GithubSponsorsExport < ApplicationRecord
       end
       export = find_by(payout_date: date) || snapshot!(date)
       incomplete.concat(export.resume!) unless export.csv_data
-      yield export if block_given?
       export
     end
     raise Allocation::PayoutIncomplete, incomplete.join("\n") if incomplete.any?
@@ -152,7 +148,43 @@ class GithubSponsorsExport < ApplicationRecord
       out << Allocation::GITHUB_SPONSORS_CSV_HEADERS
       rows.each { |row| out << row.values_at(:username, :amount_usd) }
     end
-    update!(csv_data: csv, failure_reason: nil)
+    update!(csv_data: csv, failure_reason: nil, email_pending: true)
+  end
+
+  CSV_RECIPIENT = 'benjam@opencollective.com'.freeze
+
+  # Returns the payout dates whose email failed or needs confirming; failed sends are retried on the next run.
+  def self.email_pending_csvs
+    where(email_pending: true).where.not(csv_data: nil).order(:payout_date).filter_map do |export|
+      export.email_csv!
+      nil
+    rescue StandardError => error
+      Rails.logger.error("GitHub Sponsors CSV email for #{export.payout_date} failed: #{error.class}: #{error.message}")
+      "#{export.payout_date}: #{error.is_a?(ReconciliationError) ? error.message : error.class}"
+    end
+  end
+
+  # The attempt is committed before sending. A send that raises clears it and is retried; a send
+  # interrupted before the result is saved leaves it set, so the CSV is not sent a second time
+  # until someone confirms whether the first copy arrived and clears email_attempted_at.
+  # update_columns leaves updated_at, the manifest's published_at, unchanged.
+  def email_csv!
+    claimed = with_lock do
+      next false unless email_pending?
+      if email_attempted_at
+        raise ReconciliationError, "confirm whether the email sent at #{email_attempted_at.iso8601} arrived, then clear email_attempted_at"
+      end
+      update_columns(email_attempted_at: Time.current)
+    end
+    return unless claimed
+
+    begin
+      AllocationMailer.github_sponsors_csv(CSV_RECIPIENT, self).deliver_now
+    rescue StandardError
+      update_columns(email_attempted_at: nil)
+      raise
+    end
+    update_columns(email_pending: false, emailed_at: Time.current, email_attempted_at: nil)
   end
 
   def self.legacy_date?(date)

@@ -37,6 +37,10 @@
       "schedule": "30 5 * * *"
     },
     {
+      "command": "bundle exec rake funds:email_sponsors_csv",
+      "schedule": "45 5 * * *"
+    },
+    {
       "command": "bundle exec rake funds:reconcile_payouts",
       "schedule": "0 6 * * *"
     },
