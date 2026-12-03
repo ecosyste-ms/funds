@@ -28,8 +28,19 @@ namespace :funds do
   end
 
   task run_allocations: :environment do
-    Fund.all.find_each(&:allocate_to_projects)
+    failures = []
+    Fund.all.find_each do |fund|
+      next unless fund.allocation_due?
+
+      committed = fund.committed_cents
+      fund.sync_transactions if fund.opencollective_project_id.present?
+      fund.allocate_to_projects(committed: committed)
+    rescue StandardError => error
+      Rails.logger.error("Allocation failed for #{fund.slug}: #{error.class}: #{error.message}")
+      failures << "#{fund.slug}: #{error.class}: #{error.message}"
+    end
     Allocation.not_completed.find_each(&:send_invitations)
+    raise Fund::AllocationError, "Allocation skipped for funds:\n#{failures.join("\n")}" if failures.any?
   end
 
   desc 'Refresh the status of every Open Collective expense that has not reached a final state'
