@@ -107,6 +107,23 @@ class AllocationTest < ActiveSupport::TestCase
     assert_equal 40_000, ProjectAllocation.find_by(project_id: @project1.id).amount_cents
   end
 
+  test 'projects whose funding source is on an unapproved platform are allocated without it and invited by email' do
+    polar = create(:funding_source, platform: 'polar.sh', url: 'https://polar.sh/redux')
+    @project2.update!(funding_source: polar, owner: { 'login' => 'reduxjs', 'email' => 'maintainer@example.com' })
+    liberapay = create(:funding_source, platform: 'liberapay.com', url: 'https://liberapay.com/express')
+    allocations = [
+      { project_id: @project2.id, allocation: 30_000, score: 0.3, funding_source_id: polar.id },
+      { project_id: @project3.id, allocation: 30_000, score: 0.3, funding_source_id: liberapay.id }
+    ]
+
+    @allocation.save_project_allocations(allocations, 5000, {}, {})
+
+    unapproved = ProjectAllocation.find_by(project_id: @project2.id)
+    assert_nil unapproved.funding_source_id
+    assert_equal liberapay.id, ProjectAllocation.find_by(project_id: @project3.id).funding_source_id
+    assert_equal 'Email invite: maintainer@example.com', unapproved.reload.payout_method_name
+  end
+
   test 'payout creates one expense per funding source for proxy collectives, not one per project' do
     funding_source = FundingSource.create!(
       url: 'https://github.com/sponsors/dtolnay',

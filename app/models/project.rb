@@ -797,7 +797,8 @@ class Project < ApplicationRecord
   def preferred_funding_platform
     # pick the first funding platform from unique_funding_domains, preferring opencollective.com, otherwise prefer github.com if it's there
     domains = unique_funding_domains
-    %w[opencollective.com github.com].find { |domain| domains.include?(domain) } || domains.first || 'Unknown'
+    %w[opencollective.com github.com].find { |domain| domains.include?(domain) } ||
+      domains.find { |domain| FundingSource::APPROVED_PLATFORMS.include?(domain) } || domains.first || 'Unknown'
   end
 
   def link_for_preferred_platform
@@ -943,8 +944,9 @@ class Project < ApplicationRecord
     end.uniq
   end
 
+  # A link on an unapproved platform can't be paid, so the invite goes to the repository's contact.
   def contact_recipient_url
-    funding_source&.url.presence || repository_url
+    (funding_source.url.presence if funding_source&.approved?) || repository_url
   end
 
   def github_contact_login(recipient_url)
