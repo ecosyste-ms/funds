@@ -784,87 +784,8 @@ class ProjectAllocation < ApplicationRecord
     inv
   end
 
-  def check_collective_existence(slug)
-    query = <<-GQL
-      query($slug: String!) {
-        account(slug: $slug) {
-          id
-          slug
-        }
-      }
-    GQL
-  
-    variables = { slug: slug }
-    payload = { query: query, variables: variables }.to_json
-  
-    response = Faraday.post(
-      "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}",
-      payload,
-      { 'Content-Type' => 'application/json' }
-    )
-  
-    response_body = JSON.parse(response.body)
-    
-    if response_body['data'] && response_body['data']['account']
-      puts "Collective exists with slug: #{slug}"
-      return response_body['data']['account']
-    elsif response_body['errors']
-      puts "Error checking collective existence: #{response_body['errors']}"
-      return nil
-    else
-      puts "No existing collective with slug: #{slug}"
-      return nil
-    end
-  end
-
   def find_or_create_proxy_collective(url)
     ProxyCollective.find_or_create_by_website(url)
-  end
-
-  def add_funds_to_proxy_collective(proxy_collective_slug, amount_cents, description)
-    return if funding_rejected?
-    query = <<-GQL
-      mutation AddFunds($fromAccount: AccountReferenceInput!, $account: AccountReferenceInput!, $amount: AmountInput!, $description: String!) {
-        addFunds(
-          fromAccount: $fromAccount,
-          account: $account,
-          amount: $amount,
-          description: $description
-        ) {
-          id
-          amount {
-            value
-            currency
-          }
-          description
-        }
-      }
-    GQL
-
-    variables = {
-        "fromAccount": { "slug": fund.oc_project_slug },
-        "account": { "slug": proxy_collective_slug },
-        "amount": { "valueInCents": amount_cents, "currency": "USD" },
-        "description": "Funding for proxy collective services"
-    }
-
-    payload = { query: query, variables: variables }.to_json
-
-    response = Faraday.post(
-      "https://#{ENV['OPENCOLLECTIVE_DOMAIN']}/api/graphql/v2?personalToken=#{ENV['OPENCOLLECTIVE_TOKEN']}",
-      payload,
-      { 'Content-Type' => 'application/json' }
-    )
-  
-    response_body = JSON.parse(response.body)
-
-    if response_body['errors']
-      puts "Error adding funds to proxy collective: #{response_body['errors']}"
-    else
-      puts "Funds added to proxy collective successfully:"
-      puts JSON.pretty_generate(response_body['data']['addFunds'])
-      response_body['data']['addFunds']
-    end
   end
 
   def funder_names

@@ -38,6 +38,26 @@ class ProxyExpenseApprovalTest < ActionDispatch::IntegrationTest
     end
   end
 
+  [
+    ['GraphQL errors', { body: { errors: [{ message: 'Vendor denied' }] }.to_json }, 'Could not create vendor: Vendor denied'],
+    ['an HTTP error', { status: 502, body: 'Bad gateway' }, 'Could not create vendor: HTTP 502'],
+    ['no vendor', { body: { data: { createVendor: nil } }.to_json }, 'Open Collective did not return the created vendor']
+  ].each do |name, response, message|
+    test "vendor creation with #{name} records the reason and creates no local vendor" do
+      @vendor.destroy!
+      oc_request('createVendor').to_return(response)
+      create_request = oc_request('createExpense')
+
+      assert_no_difference('ProxyCollective.count') { @allocation.payout }
+
+      assert_not_requested create_request
+      @members.each do |member|
+        assert_nil member.reload.paid_at
+        assert_equal message, member.events.errors.for_type('payout_failed').sole.message
+      end
+    end
+  end
+
   test 'an approval retry checks the existing shared expense and never creates a second one' do
     create_request = oc_request('createExpense').to_return(body: { data: { createExpense: @receipt } }.to_json)
     approve_request = oc_request('processExpense').with { |r| JSON.parse(r.body).dig('variables', 'expense', 'id') == 'expense-id' }
