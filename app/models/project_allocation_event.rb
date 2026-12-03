@@ -30,6 +30,7 @@ class ProjectAllocationEvent < ApplicationRecord
     payout_non_osc_collective
     payout_proxy_collective
     proxy_expense_attempt
+    payout_attempt
     payout_expense_invite
     payout_completed
     payout_failed
@@ -54,6 +55,23 @@ class ProjectAllocationEvent < ApplicationRecord
   ].freeze
 
   ALL_EVENTS = (ALLOCATION_EVENTS + INVITATION_EVENTS).freeze
+
+  ATTEMPT_EVENTS = %w[proxy_expense_attempt payout_attempt].freeze
+
+  # One word with no hyphens, commas or spaces, so Open Collective's expense search
+  # compares it against the stored reference.
+  def self.new_payout_reference(kind)
+    "funds_#{kind}_#{SecureRandom.hex(8)}"
+  end
+
+  # Attempts recorded before references were stored used the attempt id.
+  def payout_reference
+    metadata&.dig('reference') || "funds-proxy-#{id}"
+  end
+
+  def legacy_payout_reference?
+    metadata&.dig('reference').blank?
+  end
 
   def success?
     status == 'success'
