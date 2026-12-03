@@ -33,6 +33,10 @@
       "schedule": "0 5 * * *"
     },
     {
+      "command": "bundle exec rake funds:send_expense_emails",
+      "schedule": "30 5 * * *"
+    },
+    {
       "command": "bundle exec rake funds:reconcile_payouts",
       "schedule": "0 6 * * *"
     },

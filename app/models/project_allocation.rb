@@ -171,6 +171,7 @@ class ProjectAllocation < ApplicationRecord
         log_event('payout_skipped', status: 'success', message: "Skipped expense invite: #{result[:skipped]}", metadata: result)
       elsif result
         log_event('payout_completed', message: "Sent expense invite to: #{contact_email}")
+        result.send_expense_invite_email
       else
         log_event('payout_failed', status: 'error', message: "Failed to send expense invite to: #{contact_email}")
       end
@@ -198,6 +199,7 @@ class ProjectAllocation < ApplicationRecord
       log_event('payout_skipped', status: 'success', message: "Skipped expense invite fallback: #{result[:skipped]}", metadata: result)
     elsif result
       log_event('payout_completed', message: "Sent expense invite (fallback) to: #{contact_email}")
+      result.send_expense_invite_email
     else
       log_event('payout_failed', status: 'error', message: "Failed to send expense invite fallback to: #{contact_email}")
     end

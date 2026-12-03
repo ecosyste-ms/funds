@@ -49,6 +49,7 @@ class ProjectAllocationEvent < ApplicationRecord
     invitation_rejected
     expense_created
     expense_email_sent
+    expense_email_failed
     expense_approved
     expense_unapproved
     expense_deleted
