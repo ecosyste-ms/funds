@@ -126,6 +126,24 @@ class Fund < ApplicationRecord
     all_keywords.each do |keyword|
       import_projects_from_packages(keyword)
     end
+    all_keywords.each do |topic|
+      import_projects_from_repos(topic)
+    end
+  end
+
+  def import_projects_from_repos(topic)
+    url = "https://repos.ecosyste.ms/api/v1/topics/#{ERB::Util.url_encode(topic)}"
+    response = ecosystems_api_request(url, per_page: 100, sort: 'stargazers_count', fork: false, archived: false)
+    return unless response.status == 200
+
+    JSON.parse(response.body).fetch('repositories').each do |repo|
+      next if repo['html_url'].blank?
+
+      project = Project.select(:id).find_or_create_by!(url: repo['html_url']) do |record|
+        record.keywords = repo['topics']
+      end
+      project.sync_async if project.previously_new_record?
+    end
   end
 
   def import_projects_from_packages(keyword)

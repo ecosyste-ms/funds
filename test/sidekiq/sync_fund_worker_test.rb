@@ -16,12 +16,38 @@ class SyncFundWorkerTest < ActiveSupport::TestCase
       .to_return(body: { packages: [@incoming, @incoming] }.to_json)
     stub_request(:get, endpoint).with(query: { page: 2, per_page: 100 })
       .to_return(body: { packages: [] }.to_json)
+    stub_request(:get, %r{repos.ecosyste.ms/api/v1/topics/parsing}).to_return(status: 503)
 
     SyncFundWorker.new.perform(fund.id)
 
     assert_equal [@package], @project.reload.packages
     assert_equal @repository, @project.repository
     assert_equal %w[parsing ruby], @project.keywords
+  end
+
+  test 'Redis topic discovery queues new repositories once across aliases and repeated syncs' do
+    fund = create(:fund, primary_topic: 'redis', secondary_topics: %w[redis-db redisdb])
+    redis = { html_url: 'https://github.com/redis/redis', topics: %w[cache redis redis-db] }
+    client = { html_url: 'https://github.com/redis/redis-rb', topics: %w[redisdb ruby] }
+    existing = { html_url: @project.url.upcase, topics: ['redis'] }
+    stub_request(:get, %r{packages.ecosyste.ms/api/v1/keywords/}).to_return(body: { packages: [] }.to_json)
+    { 'redis' => [redis, existing], 'redis-db' => [redis], 'redisdb' => [client] }.each do |topic, repos|
+      stub_request(:get, "https://repos.ecosyste.ms/api/v1/topics/#{topic}")
+        .with(query: { per_page: 100, sort: 'stargazers_count', fork: 'false', archived: 'false' })
+        .to_return(body: { repositories: repos }.to_json)
+    end
+
+    SyncProjectWorker.clear
+    assert_difference 'Project.count', 2 do
+      2.times { SyncFundWorker.new.perform(fund.id) }
+    end
+
+    project = Project.find_by!(url: redis[:html_url])
+    assert_equal redis[:topics], project.keywords
+    assert_includes project.repos_api_url, '/repositories/lookup'
+    assert_equal [[project.id], [Project.find_by!(url: client[:html_url]).id]], SyncProjectWorker.jobs.map { |job| job['args'] }
+  ensure
+    SyncProjectWorker.clear
   end
 
   test 'registry import keeps the repository separate from the stored package' do
