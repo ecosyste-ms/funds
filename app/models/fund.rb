@@ -161,7 +161,7 @@ class Fund < ApplicationRecord
       packages = packages.reject { |p| p['status'].present? || p['repository_url'].blank? }
       packages.each do |package|
         project = Project.find_or_create_by(url: package['repository_url'])
-        project.repository = package['repo_metadata'] if project.repository.blank?
+        project.repository = Project.stored_repository(package['repo_metadata']) if project.repository.blank?
         project.add_package(package)
         if package['registry']
           registry_name = package['registry']['name'] 
@@ -194,7 +194,7 @@ class Fund < ApplicationRecord
       packages = packages.reject { |p| p['repository_url'].blank? }
       packages.each do |package|
         project = Project.find_or_create_by(url: package['repository_url'])
-        project.repository = package['repo_metadata'] if project.repository.blank?
+        project.repository = Project.stored_repository(package['repo_metadata']) if project.repository.blank?
         project.add_package(package)
         project.registry_names += [registry_name] unless project.registry_names.include?(registry_name)
         project.save
