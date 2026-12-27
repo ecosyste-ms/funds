@@ -74,9 +74,9 @@
                 <li>
                   Homepage: <%= package['homepage'] %>
                 </li>
-                <% if package['keywords'].present? %>
+                <% if package['keywords_array'].present? %>
                 <li>
-                  Keywords: <%= package['keywords'].join(', ') %>
+                  Keywords: <%= package['keywords_array'].join(', ') %>
                 </li>
                 <% end %>
                 <% if package['status'].present? %>
@@ -92,9 +92,9 @@
                 <li>
                   Licenses: <%= package['licenses'] %>
                 </li>
-                <% if package['keywords'].present? %>
+                <% if package['keywords_array'].present? %>
                 <li>
-                  Keywords: <%= package['keywords'] %>
+                  Keywords: <%= package['keywords_array'] %>
                 </li>
                 <% end %>
                 <li>

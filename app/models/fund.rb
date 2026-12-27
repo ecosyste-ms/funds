@@ -169,7 +169,7 @@ class Fund < ApplicationRecord
         end
         all_keywords = []
         all_keywords += Array(package['repo_metadata']["topics"]) if package['repo_metadata'].present?
-        all_keywords += Array(package["keywords"])
+        all_keywords += Array(package["keywords_array"])
         project.keywords = all_keywords.reject(&:blank?).uniq { |keyword| keyword.downcase }.dup
         project.save
         project.sync_async unless project.last_synced_at.present?

@@ -42,6 +42,15 @@ class ProjectTest < ActiveSupport::TestCase
     }], project.reload.packages
   end
 
+  test 'combine_keywords merges repository topics with package keywords' do
+    project = create(:project, repository: { 'topics' => ['Parsing'] },
+      packages: [{ 'keywords_array' => %w[parsing ruby] }, { 'keywords_array' => nil }, {}, { 'keywords_array' => ['ast', ''] }])
+
+    project.combine_keywords
+
+    assert_equal %w[Parsing ruby ast], project.reload.keywords
+  end
+
   test 'fetch_repository drops the scorecard, tags and unused host fields' do
     project = create(:project, url: 'https://github.com/example/project')
     stub_request(:get, project.repos_api_url).to_return(body: {
