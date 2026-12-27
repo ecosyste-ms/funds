@@ -12,6 +12,47 @@ class Project < ApplicationRecord
   belongs_to :funding_source, optional: true
   belongs_to :canonical_project, class_name: 'Project', optional: true
 
+  STORED_PACKAGE_KEYS = %w[
+    id name ecosystem description homepage keywords status licenses documentation_url
+    registry_url repository_url dependent_packages_url
+    latest_release_number latest_release_published_at last_synced_at versions_count
+    dependent_packages_count dependent_repos_count downloads downloads_period docker_downloads_count
+    rankings maintainers advisories
+  ].freeze
+  UNUSED_REPOSITORY_KEYS = %w[scorecard tags].freeze
+
+  def self.stored_package(package)
+    stored = package.slice(*STORED_PACKAGE_KEYS, 'registry', 'metadata')
+    stored['registry'] = stored['registry'].slice('name') if stored['registry'].is_a?(Hash)
+    stored['metadata'] = stored['metadata'].slice('funding') if stored['metadata'].is_a?(Hash)
+    stored
+  end
+
+  def self.stored_repository(repository)
+    return repository unless repository.is_a?(Hash)
+
+    stored = repository.except(*UNUSED_REPOSITORY_KEYS)
+    stored['host'] = repository['host'].slice('name') if repository['host'].is_a?(Hash)
+    stored
+  end
+
+  # Loads one project at a time: a single packages value can be hundreds of megabytes.
+  def self.trim_stored_json
+    in_batches(of: 1000) do |batch|
+      batch.pluck(:id).each do |id|
+        project = select(:id, :packages, :repository).find_by(id: id)
+        next unless project
+
+        changes = {}
+        packages = project.packages.map { |package| stored_package(package) } if project.packages.is_a?(Array)
+        changes[:packages] = packages if packages && packages != project.packages
+        repository = stored_repository(project.repository)
+        changes[:repository] = repository if repository != project.repository
+        project.update_columns(changes) if changes.any?
+      end
+    end
+  end
+
   scope :canonical, -> { where(canonical_project_id: nil) }
   scope :active, -> { where("(repository ->> 'archived') = ?", 'false') }
   scope :archived, -> { where("(repository ->> 'archived') = ?", 'true') }
@@ -252,7 +293,7 @@ class Project < ApplicationRecord
   def fetch_repository
     response = ecosystems_api_request(repos_api_url)
     return unless response.success?
-    self.repository = JSON.parse(response.body)
+    self.repository = self.class.stored_repository(JSON.parse(response.body))
     self.save
   rescue
     puts "Error fetching repository for #{repository_url}"
@@ -320,7 +361,7 @@ class Project < ApplicationRecord
   def add_package(package)
     return if packages.any? { |existing| existing['registry_url'] == package['registry_url'] }
 
-    self.packages += [package.except('repo_metadata')]
+    self.packages += [self.class.stored_package(package)]
   end
 
   def has_next_page?(response)
@@ -339,7 +380,7 @@ class Project < ApplicationRecord
       items.each do |item|
         id = item["id"]
         raise "Missing package id in item: #{item.inspect}" if id.blank?
-        packages[id] ||= item.except('repo_metadata')
+        packages[id] ||= self.class.stored_package(item)
       end
 
       break unless has_next_page?(response)

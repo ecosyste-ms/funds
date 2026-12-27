@@ -21,7 +21,7 @@ class SyncFundWorkerTest < ActiveSupport::TestCase
     SyncFundWorker.new.perform(fund.id)
 
     assert_equal [@package], @project.reload.packages
-    assert_equal @repository, @project.repository
+    assert_equal({ 'topics' => ['parsing'] }, @project.repository)
     assert_equal %w[parsing ruby], @project.keywords
   end
 
@@ -61,7 +61,7 @@ class SyncFundWorkerTest < ActiveSupport::TestCase
     SyncFundWorker.new.perform(fund.id)
 
     assert_equal [@package], @project.reload.packages
-    assert_equal @repository, @project.repository
+    assert_equal({ 'topics' => ['parsing'] }, @project.repository)
     assert_equal ['rubygems.org'], @project.registry_names
   end
 end

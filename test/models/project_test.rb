@@ -22,6 +22,57 @@ class ProjectTest < ActiveSupport::TestCase
     FundingSource.instance_variable_set(:@open_collective_github_sponsors_mapping, nil)
   end
 
+  test 'fetch_packages stores only the package fields the app reads' do
+    project = create(:project, url: 'https://github.com/example/project')
+    stub_request(:get, "#{project.packages_url}&page=1").to_return(body: [{
+      'id' => 1, 'name' => 'example', 'ecosystem' => 'npm', 'downloads' => 5,
+      'registry' => { 'name' => 'npmjs.org', 'packages_count' => 9 },
+      'metadata' => { 'funding' => 'https://opencollective.com/example', 'dist' => { 'size' => 1 } },
+      'maintainers' => [{ 'login' => 'someone' }],
+      'repo_metadata' => { 'tags' => ['v1'] }, 'issue_metadata' => { 'issues_count' => 3 }, 'versions_url' => 'https://example.org'
+    }].to_json)
+
+    project.fetch_packages
+
+    assert_equal [{
+      'id' => 1, 'name' => 'example', 'ecosystem' => 'npm', 'downloads' => 5,
+      'registry' => { 'name' => 'npmjs.org' },
+      'metadata' => { 'funding' => 'https://opencollective.com/example' },
+      'maintainers' => [{ 'login' => 'someone' }]
+    }], project.reload.packages
+  end
+
+  test 'fetch_repository drops the scorecard, tags and unused host fields' do
+    project = create(:project, url: 'https://github.com/example/project')
+    stub_request(:get, project.repos_api_url).to_return(body: {
+      'full_name' => 'example/project', 'host' => { 'name' => 'GitHub', 'repositories_count' => 9 },
+      'scorecard' => { 'score' => 5 }, 'tags' => ['v1'], 'metadata' => { 'files' => {} }
+    }.to_json)
+
+    project.fetch_repository
+
+    assert_equal({ 'full_name' => 'example/project', 'host' => { 'name' => 'GitHub' }, 'metadata' => { 'files' => {} } },
+      project.reload.repository)
+  end
+
+  test 'trim_stored_json rewrites existing rows and leaves trimmed rows untouched' do
+    large = create(:project,
+      packages: [{ 'name' => 'example', 'registry' => { 'name' => 'npmjs.org', 'url' => 'https://npmjs.org' }, 'repo_metadata' => { 'tags' => ['v1'] } }],
+      repository: { 'full_name' => 'example/project', 'scorecard' => { 'score' => 5 } })
+    trimmed = create(:project, packages: [{ 'name' => 'other', 'registry' => { 'name' => 'npmjs.org' } }], repository: { 'full_name' => 'example/other' })
+    empty = create(:project, packages: nil, repository: nil)
+    updated_at = trimmed.reload.updated_at
+
+    Project.trim_stored_json
+
+    assert_equal [{ 'name' => 'example', 'registry' => { 'name' => 'npmjs.org' } }], large.reload.packages
+    assert_equal({ 'full_name' => 'example/project' }, large.repository)
+    assert_equal [{ 'name' => 'other', 'registry' => { 'name' => 'npmjs.org' } }], trimmed.reload.packages
+    assert_equal updated_at, trimmed.updated_at
+    assert_nil empty.reload.packages
+    assert_nil empty.repository
+  end
+
   test 'package funding links tolerate absent metadata and preserve supported funding formats' do
     project = build(:project, packages: [
       { 'metadata' => nil },
