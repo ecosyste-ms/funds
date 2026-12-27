@@ -5,7 +5,7 @@ class SyncFundWorkerTest < ActiveSupport::TestCase
     @project = create(:project)
     @repository = { 'topics' => ['parsing'], 'tags' => ['v1'] }
     @package = { 'id' => 1, 'name' => 'parser', 'registry_url' => 'https://rubygems.org/gems/parser',
-                 'repository_url' => @project.url, 'keywords' => ['ruby'] }
+                 'repository_url' => @project.url, 'keywords_array' => ['ruby'] }
     @incoming = @package.merge('repo_metadata' => @repository)
   end
 

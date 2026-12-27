@@ -13,7 +13,7 @@ class Project < ApplicationRecord
   belongs_to :canonical_project, class_name: 'Project', optional: true
 
   STORED_PACKAGE_KEYS = %w[
-    id name ecosystem description homepage keywords status licenses documentation_url
+    id name ecosystem description homepage keywords_array status licenses documentation_url
     registry_url repository_url dependent_packages_url
     latest_release_number latest_release_published_at last_synced_at versions_count
     dependent_packages_count dependent_repos_count downloads downloads_period docker_downloads_count
@@ -214,7 +214,7 @@ class Project < ApplicationRecord
   def combine_keywords
     all_keywords = []
     all_keywords += repository["topics"] if repository.present?
-    all_keywords += packages.map{|p| p["keywords"]}.flatten if packages.present?
+    all_keywords += packages.flat_map{|p| Array(p["keywords_array"]) } if packages.present?
     self.keywords = all_keywords.reject(&:blank?).uniq { |keyword| keyword.downcase }.dup
     self.save
   rescue FrozenError
